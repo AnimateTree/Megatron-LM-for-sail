@@ -761,6 +761,35 @@ if _TRITON_AVAILABLE:
                     mask=mask_s,
                 )
 
+    @triton.jit
+    def _four_stream_post_vjp(G, X, R, H, P, DX, DR, DH, DP, D: tl.constexpr, B: tl.constexpr):
+        """One token per program. Rows 0..3 mix the residual, row 4 expands the branch."""
+        token = tl.program_id(0)
+        col = tl.arange(0, B)
+        valid = col < D
+        for row in tl.static_range(5):
+            if row == 4:
+                value = tl.load(X + token * D + col, valid, 0).to(tl.float32)
+            else:
+                value = tl.load(R + (token * 4 + row) * D + col, valid, 0).to(tl.float32)
+            grad = tl.full((B,), 0, tl.float32)
+            for j in tl.static_range(4):
+                dy = tl.load(G + (token * 4 + j) * D + col, valid, 0).to(tl.float32)
+                if row == 4:
+                    coeff = tl.load(P + token * 4 + j)
+                else:
+                    coeff = tl.load(H + (token * 4 + row) * 4 + j)
+                grad = tl.fma(coeff, dy, grad)
+                dot = tl.sum(value * dy, 0)
+                if row == 4:
+                    tl.store(DP + token * 4 + j, dot)
+                else:
+                    tl.store(DH + (token * 4 + row) * 4 + j, dot)
+            if row == 4:
+                tl.store(DX + token * D + col, grad, valid)
+            else:
+                tl.store(DR + (token * 4 + row) * D + col, grad, valid)
+
     def _triton_h_post_bda_bwd(
         grad_output: Tensor,
         h_res: Tensor,
@@ -3235,6 +3264,35 @@ class FusedHPostBDA(torch.autograd.Function):
         return (*grads, None, None)
 
 
+class _FourStreamPostBDA(FusedHPostBDA):
+    """Compute the branch, residual and mixing gradients together for four residual streams."""
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_output):
+        residual_mix, residual, post_mix, branch = ctx.saved_tensors
+        d_residual_mix, d_residual, d_post_mix, d_branch = map(
+            torch.empty_like, (residual_mix, residual, post_mix, branch)
+        )
+        width = branch.size(-1)
+        tokens = branch.numel() // width
+        _four_stream_post_vjp[(tokens,)](
+            grad_output.contiguous(),
+            branch,
+            residual,
+            residual_mix,
+            post_mix,
+            d_branch,
+            d_residual,
+            d_residual_mix,
+            d_post_mix,
+            width,
+            triton.next_power_of_2(width),
+            num_warps=4,
+        )
+        return d_residual_mix, d_residual, d_post_mix, d_branch, None, None, None
+
+
 def fused_sinkhorn(
     input_logits: Tensor, num_iterations: int, eps: float = 1e-6, *, backend: MHCBackend = "auto"
 ) -> Tensor:
@@ -3282,10 +3340,34 @@ def fused_h_post_bda(
     bias: Optional[Tensor],
     *,
     backend: MHCBackend = "auto",
+    triton_backward: bool = False,
     output_dtype: torch.dtype | None = None,
 ) -> Tensor:
     """Mix in FP32; optional output_dtype casts on store without a full FP32 output."""
     _validate_mhc_backend(backend)
+    if (
+        triton_backward
+        and backend == "triton"
+        and _get_triton_h_post_bda_bwd(backend) is not None
+        and bias is None
+        and original_residual.ndim == 4
+        and original_residual.shape[-2:] == (4, 5120)
+        and x.shape == original_residual.shape[:-2] + (5120,)
+        and h_post.shape == original_residual.shape[:-1]
+        and h_res.shape == h_post.shape + (4,)
+        and x.numel() > 0
+        and x.dtype == torch.bfloat16
+        and original_residual.dtype == torch.bfloat16
+        and h_post.dtype == h_res.dtype == torch.float32
+        and output_dtype == torch.bfloat16
+        and all(
+            t.is_cuda and t.device == x.device and t.is_contiguous()
+            for t in (x, h_post, h_res, original_residual)
+        )
+    ):
+        return _FourStreamPostBDA.apply(
+            h_res, original_residual, h_post, x, bias, backend, output_dtype
+        )
     if _backend_uses_triton(backend) or _backend_uses_cutile(backend):
         return FusedHPostBDA.apply(h_res, original_residual, h_post, x, bias, backend, output_dtype)
     if output_dtype is not None:

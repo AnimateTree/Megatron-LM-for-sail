@@ -498,7 +498,16 @@ class HyperConnectionModule(MegatronModule):
                     and env_flag("MCORE_MHC_TRITON_AGGREGATE_BWD", False)
                 ),
             )
-            self._h_post_bda_op = partial(fused_h_post_bda, backend=backend)
+            self._h_post_bda_op = partial(
+                fused_h_post_bda,
+                backend=backend,
+                triton_backward=(
+                    self.single_pass
+                    and self.n == 4
+                    and backend == "triton"
+                    and env_flag("MCORE_MHC_TRITON_POST_BWD", False)
+                ),
+            )
             self._proj_rms_compute_h_op = partial(fused_proj_rms_compute_h, backend=backend)
             # The cuTile kernels build (tile_m, n) tiles, and cuTile tile dimensions must be powers
             # of two; the backward tiles the n^2 + 2n mapping outputs in one tile of <= 256.
