@@ -87,9 +87,9 @@ jobs:
             exit "$merge_status"
           fi
           [[ "$(git rev-parse MERGE_HEAD)" == "$UPSTREAM_SHA" ]] || exit 1
-          # Preserve the entire target branch workflow subtree in the candidate index.
+          # Reset only the workflow index entries, including paths deleted on our branch.
           # Disposable runner files are not committed or executed by publishing.
-          git restore --source="$BASE_SHA" --staged -- .github/workflows
+          git reset -q "$BASE_SHA" -- .github/workflows
           git diff --cached --quiet "$BASE_SHA" -- .github/workflows || {
             echo '::error::Protected workflow files differ from our branch.'
             exit 1
