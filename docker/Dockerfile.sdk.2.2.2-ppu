@@ -1,0 +1,128 @@
+# syntax=docker/dockerfile:1.7
+# Self-contained PPU training image for the SAIL 0.20 release line: the
+# Megatron-LM source tree lives in /opt/megatron-lm and is installed editable,
+# matching how upstream runs training.
+# Build from the repository root with docker build -f docker/Dockerfile.sdk.2.2.2-ppu .
+# PPU SDK 2.2.2 / PyTorch 2.13.0 / Ubuntu 24.04 / CUDA 13.0 / Python 3.12.
+ARG PPU_IMAGE=pkg.flytiger-eco.com/docker_release/pytorch:2.13.0-ubuntu24.04-cuda13.0-py312-v2.2.2
+FROM ${PPU_IMAGE} AS dependencies
+USER root
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_INDEX_URL=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple \
+    PIP_CONFIG_FILE=/dev/null PIP_EXTRA_INDEX_URL="" PIP_FIND_LINKS="" \
+    PIP_NO_INPUT=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_CACHE_DIR=1 \
+    PYTHONNOUSERSITE=1 MAX_JOBS=16
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git make wget gettext-base \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m pip uninstall --yes megatron-core cloud-tpu-client protobuf
+
+RUN --mount=type=bind,source=pyproject.toml,target=/run/pyproject.toml <<'PPU_DEPENDENCIES'
+build_dir=$(mktemp -d)
+trap 'rm -rf "$build_dir"' EXIT
+cd "$build_dir"
+
+# Remove the inherited startup hooks before replacing the old Google packages.
+site=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+find "$site" -maxdepth 1 -name '*.pth' ! -name distutils-precedence.pth -delete
+
+# Restore the PPU Triton build and MKL runtime dependencies omitted by SDK 2.2.2.
+python3 -m pip install --no-build-isolation --no-deps \
+    'triton==3.7.0+v0.1.0.ppu2.2.0' 'intel-openmp==2021.1.1' 'tbb==2021.1.1'
+
+cat > vendor_hashes.py <<'PY'
+import hashlib
+import json
+import sysconfig
+from pathlib import Path
+
+site = Path(sysconfig.get_path('purelib'))
+hashes = {}
+for name in ('torch', 'triton'):
+    package = site / name
+    if not package.is_dir():
+        raise RuntimeError(f'Missing PPU package: {name}')
+    for path in package.rglob('*'):
+        if path.is_file() and path.suffix != '.pyc':
+            with path.open('rb') as stream:
+                hashes[str(path.relative_to(site))] = hashlib.file_digest(stream, 'sha256').hexdigest()
+print(json.dumps(hashes, sort_keys=True))
+PY
+python3 vendor_hashes.py > vendor-before.json
+
+python3 - <<'PY'
+import importlib.metadata as md
+import tomllib
+from pathlib import Path
+
+from packaging.requirements import Requirement
+
+if md.version('torch').split('+')[0] != '2.13.0':
+    raise RuntimeError('This image requires PyTorch 2.13.0')
+
+# TE 2.21 uses its native ppu2.2.1 build. The other native packages keep the
+# SDK 2.2.0 wheels used by the SDK 2.2.1 image.
+native = [
+    'transformer-engine==2.21.0+v0.1.0.ppu2.2.1',
+    'nvidia-cudnn-frontend==1.29.1',
+    'flash-attn==2.8.2+v0.2.0.ppu2.2.0',
+    'mamba-ssm==2.3.1+v0.1.0.ppu2.2.0',
+    'causal-conv1d==1.7.0+v0.1.0.ppu2.2.0',
+    'pla==1.0.0+v0.1.0.ppu2.2.0',
+    'fla-core==0.5.2+v0.1.0.ppu2.2.0',
+    'flash-linear-attention==0.5.2+v0.1.0.ppu2.2.0',
+    'emerging-optimizers==0.3.0',
+    'apex==24.4.1+v0.1.0.ppu2.2.0',
+    'nvidia-resiliency-ext==0.6.0',
+]
+base = []
+for name in ('torch', 'triton', 'torchvision', 'scipy', 'scikit-learn'):
+    try:
+        base.append(f'{name}=={md.version(name)}')
+    except md.PackageNotFoundError:
+        if name in ('torch', 'triton'):
+            raise
+project = tomllib.loads(Path('/run/pyproject.toml').read_text())['project']
+requirements = project['dependencies'] + project['optional-dependencies']['training']
+if any('\n' in spec or '\r' in spec or Requirement(spec).url for spec in requirements):
+    raise RuntimeError('Training dependencies must be package requirements from the configured index')
+Path('requirements.txt').write_text('\n'.join(requirements + native) + '\n')
+Path('constraints.txt').write_text('\n'.join(base + native + ['numpy==1.26.4', 'pyarrow==21.0.0']) + '\n')
+PY
+
+export PIP_CONSTRAINT="$build_dir/constraints.txt"
+python3 -m pip install --upgrade 'packaging>=24.2'
+python3 -m pip install 'setuptools>=80' wheel pybind11 ninja click pyyaml numpy
+python3 -m pip install --no-build-isolation -r requirements.txt \
+    wrapt requests tensorstore scipy scikit-learn 'pydantic<2.14' boto3 \
+    'multi-storage-client~=0.50' 'einops~=0.8' 'google-api-python-client>=2' \
+    pyzmq msgpack 'openai[aiohttp]' fastapi uvicorn datasets \
+    'tensorboard==2.20.0' 'google-crc32c==1.7.1' 'pyyaml==6.0.3'
+python3 vendor_hashes.py > vendor-after.json
+cmp vendor-before.json vendor-after.json
+
+python3 -m pip check
+PPU_DEPENDENCIES
+
+FROM dependencies AS runtime
+# Upstream Megatron-LM runs training from a source checkout that is installed
+# editable: the megatron-core wheel does not ship megatron.rl,
+# megatron/rank_log_setup.py, or megatron/core/datasets/Makefile.
+COPY megatron/ /opt/megatron-lm/megatron/
+COPY pretrain_gpt.py pretrain_hybrid.py pretrain_mamba.py pretrain_vlm.py \
+    train_rl.py gpt_builders.py hybrid_builders.py mamba_builders.py model_provider.py \
+    pyproject.toml setup.py README.md \
+    /opt/megatron-lm/
+RUN --network=none <<'PPU_RUNTIME'
+python3 -m pip install --no-build-isolation --no-deps -e /opt/megatron-lm
+python3 -m pip check
+cd /opt/megatron-lm
+python3 -I -c 'import torch; from megatron.core.datasets.utils import compile_helpers; compile_helpers(); from megatron.core.datasets import helpers_cpp'
+python3 -c 'import gpt_builders, hybrid_builders, mamba_builders, model_provider'
+python3 -c 'import megatron.rl, megatron.rank_log_setup, pretrain_gpt, train_rl'
+PPU_RUNTIME
+WORKDIR /opt/megatron-lm
+ENTRYPOINT []
+CMD ["/bin/bash"]
