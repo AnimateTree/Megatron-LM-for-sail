@@ -1,7 +1,8 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Experimental BF16 training seam for two successive single-pass mHC sublayers.
 
-One program owns all four streams of a token. No inter-CTA synchronization.
+The residual update and RMSNorm share a program per token. A separate matrix
+multiplication reuses mapping weights across tokens before Sinkhorn.
 The layout follows HyperConnectionModule (source, destination residual matrix).
 The mixed activation is rounded to BF16 before the pre-norm, as in training.
 """
@@ -27,34 +28,22 @@ def _update(token, col, branch, r0, r1, r2, r3, POST, RES, Z, J: tl.constexpr, D
 
 
 @triton.jit
-def _mega_forward(
+def _update_and_normalize(
     R,
     BRANCH,
     RES,
     POST,
     PREV,
-    W,
-    AP,
-    AO,
-    AR,
-    BIAS,
     GAMMA,
     Z,
     Y,
-    PRE,
-    NEWPOST,
-    NEWRES,
-    PROJ,
     INV,
     MIX,
     NINV,
-    INIT,
     D: tl.constexpr,
     B: tl.constexpr,
-    EPS: tl.constexpr,
     MAP_EPS: tl.constexpr,
     NORM_EPS: tl.constexpr,
-    ITERS: tl.constexpr,
 ):
     token = tl.program_id(0)
     col = tl.arange(0, B)
@@ -81,19 +70,17 @@ def _mega_forward(
     tl.store(Y + token * D + col, mixed * norm_inv * gamma, valid)
     inv = tl.rsqrt(tl.sum(z0 * z0 + z1 * z1 + z2 * z2 + z3 * z3, 0) / (4 * D) + MAP_EPS)
     tl.store(INV + token, inv)
+
+
+@triton.jit
+def _finish_coefficients(
+    PROJ, INV, AP, AO, AR, BIAS, PRE, NEWPOST, NEWRES, INIT, EPS: tl.constexpr, ITERS: tl.constexpr
+):
+    token = tl.program_id(0)
     lane = tl.arange(0, 32)
-    logits = tl.full((32,), 0, tl.float32)
-    # Keep the 4 pre, 4 post and 16 residual logits on chip through Sinkhorn.
-    for i in range(24):
-        row = W + i * 4 * D + col
-        value = z0 * tl.load(row, valid, 0)
-        value = tl.fma(z1, tl.load(row + D, valid, 0), value)
-        value = tl.fma(z2, tl.load(row + 2 * D, valid, 0), value)
-        value = tl.fma(z3, tl.load(row + 3 * D, valid, 0), value)
-        dot = tl.sum(value, 0)
-        tl.store(PROJ + token * 24 + i, dot)
-        scale = tl.where(i < 4, tl.load(AP), tl.where(i < 8, tl.load(AO), tl.load(AR)))
-        logits = tl.where(lane == i, dot * inv * scale + tl.load(BIAS + i), logits)
+    dot = tl.load(PROJ + token * 24 + lane, lane < 24, 0)
+    scale = tl.where(lane < 4, tl.load(AP), tl.where(lane < 8, tl.load(AO), tl.load(AR)))
+    logits = dot * tl.load(INV + token) * scale + tl.load(BIAS + lane, lane < 24, 0)
     small = tl.arange(0, 4)
     tl.store(PRE + token * 4 + small, tl.sigmoid(tl.gather(logits, small, 0)) + EPS)
     tl.store(NEWPOST + token * 4 + small, 2 * tl.sigmoid(tl.gather(logits, small + 4, 0)))
@@ -204,35 +191,39 @@ class _MegaBoundary(torch.autograd.Function):
             fp(tokens),
             torch.empty_like(res_mix),
         )
-        _mega_forward[(tokens,)](
+        _update_and_normalize[(tokens,)](
             residual,
             branch,
             res_mix,
             post_mix,
             shifted_mix,
-            mapping_weight,
+            gamma,
+            updated,
+            normalized,
+            mapping_inv_rms,
+            mixed,
+            norm_inv_rms,
+            width,
+            triton.next_power_of_2(width),
+            map_eps,
+            norm_eps,
+            num_warps=8,
+        )
+        with torch.autocast(device_type=residual.device.type, enabled=False):
+            torch.mm(updated.view(tokens, 4 * width).float(), mapping_weight.T, out=projection)
+        _finish_coefficients[(tokens,)](
+            projection,
+            mapping_inv_rms,
             alpha_pre,
             alpha_post,
             alpha_res,
             bias,
-            gamma,
-            updated,
-            normalized,
             pre,
             next_post,
             next_res,
-            projection,
-            mapping_inv_rms,
-            mixed,
-            norm_inv_rms,
             sinkhorn_init,
-            width,
-            triton.next_power_of_2(width),
             eps,
-            map_eps,
-            norm_eps,
             iters,
-            num_warps=8,
         )
         ctx.save_for_backward(
             residual,
