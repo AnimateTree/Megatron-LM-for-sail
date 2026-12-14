@@ -416,6 +416,7 @@ class HyperConnectionModule(MegatronModule):
     # MCORE_MHC_SP_CUTILE_PROJ_RMS (fused_mhc_kernels.SINGLE_PASS_CUTILE_PROJ_RMS): set in
     # __init__ when single-pass mappings use the cuTile split-K proj_rms_compute_h kernels.
     _single_pass_cutile_proj_rms = False
+    _four_stream_coefficients = None
 
     def __init__(self, config: TransformerConfig, layer_number: int):
         super().__init__(config)
@@ -427,6 +428,17 @@ class HyperConnectionModule(MegatronModule):
         self.single_pass = config.mhc_single_pass
         self.sinkhorn_eps = config.mhc_epsilon if self.single_pass else _MHC_SINKHORN_EPS
         self.compute_h_eps = config.mhc_epsilon if self.single_pass else _MHC_COMPUTE_H_EPS
+
+        if (
+            self.single_pass
+            and self.n == 4
+            and config.use_fused_mhc
+            and config.mhc_fused_backend == "triton"
+            and env_flag("MCORE_MHC_FUSED_COEFFICIENTS", False)
+        ):
+            from megatron.core.ops.mega_mhc import FourStreamCoefficients
+
+            self._four_stream_coefficients = FourStreamCoefficients.apply
 
         # Projection weights for dynamic mappings
         # Input: [s, b, n*C] -> Output: n^2 + 2n values per token
@@ -648,6 +660,26 @@ class HyperConnectionModule(MegatronModule):
 
     def _compute_single_pass_mappings(self, hidden_states: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         """Predict FP32 coefficients, then apply the configured Sinkhorn kernel."""
+        if (
+            self._four_stream_coefficients is not None
+            and self.training
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.numel() > 0
+            and self.sinkhorn_iterations > 0
+        ):
+            projected = _SinglePassProjectionRMS.apply(
+                hidden_states, self.mapping_proj.weight, self.norm_eps
+            )
+            return self._four_stream_coefficients(
+                projected,
+                self.alpha_pre,
+                self.alpha_post,
+                self.alpha_res,
+                self.bias,
+                self.compute_h_eps,
+                self.sinkhorn_iterations,
+            )
         if self._single_pass_cutile_proj_rms and self._single_pass_cutile_supports(hidden_states):
             pre, post, residual = self._single_pass_coefficients_cutile(hidden_states)
         else:

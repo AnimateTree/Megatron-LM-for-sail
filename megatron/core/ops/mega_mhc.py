@@ -80,7 +80,9 @@ def _finish_coefficients(
     lane = tl.arange(0, 32)
     dot = tl.load(PROJ + token * 24 + lane, lane < 24, 0)
     scale = tl.where(lane < 4, tl.load(AP), tl.where(lane < 8, tl.load(AO), tl.load(AR)))
-    logits = dot * tl.load(INV + token) * scale + tl.load(BIAS + lane, lane < 24, 0)
+    if INV is not None:
+        dot *= tl.load(INV + token)
+    logits = dot * scale + tl.load(BIAS + lane, lane < 24, 0)
     small = tl.arange(0, 4)
     tl.store(PRE + token * 4 + small, tl.sigmoid(tl.gather(logits, small, 0)) + EPS)
     tl.store(NEWPOST + token * 4 + small, 2 * tl.sigmoid(tl.gather(logits, small + 4, 0)))
@@ -131,13 +133,17 @@ def _coefficient_partials(
     g = tl.where(c[None, :] < 4, pre_vjp, tl.where(c[None, :] < 8, post_vjp, rs))
     idx = t[:, None] * 24 + c[None, :]
     proj = tl.load(PROJ + idx, valid & (c[None, :] < 24), 0)
-    inv = tl.load(INV + t, t < T, 0)
     alpha = tl.where(c < 4, tl.load(AP), tl.where(c < 8, tl.load(AO), tl.load(AR)))
     scaled = g * alpha[None, :]
-    tl.store(DPROJ + idx, scaled * inv[:, None], valid & (c[None, :] < 24))
-    tl.store(DVAR + t, -tl.sum(scaled * proj, 1) * inv * inv * inv, t < T)
+    grad_projection = scaled
+    if INV is not None:
+        inv = tl.load(INV + t, t < T, 0)
+        grad_projection *= inv[:, None]
+        tl.store(DVAR + t, -tl.sum(scaled * proj, 1) * inv * inv * inv, t < T)
+        proj *= inv[:, None]
+    tl.store(DPROJ + idx, grad_projection, valid & (c[None, :] < 24))
     tl.store(PART + block * 48 + c, tl.sum(g, 0), c < 24)
-    tl.store(PART + block * 48 + 24 + c, tl.sum(g * (proj * inv[:, None]), 0), c < 24)
+    tl.store(PART + block * 48 + 24 + c, tl.sum(g * proj, 0), c < 24)
 
 
 @triton.jit
@@ -159,7 +165,7 @@ def _coeff_vjp(gpre, gpost, gres, pre, post, proj, inv, ap, ao, ar, eps):
     blocks = triton.cdiv(t, 32)
     part = proj.new_empty(blocks, 48)
     gp = torch.empty_like(proj)
-    gv = proj.new_empty(t)
+    gv = None if inv is None else proj.new_empty(t)
     dap, dao, dar = map(torch.empty_like, (ap, ao, ar))
     bias = proj.new_empty(24)
     _coefficient_partials[(blocks,)](
@@ -193,6 +199,47 @@ def _coeff_vjp(gpre, gpost, gres, pre, post, proj, inv, ap, ao, ar, eps):
         )
     _reduce_coefficients[(1,)](part, bias, dap, dao, dar, blocks, triton.next_power_of_2(blocks))
     return gp, gv, dap, dao, dar, bias
+
+
+class FourStreamCoefficients(torch.autograd.Function):
+    """Build four-stream mixing coefficients from the normalized FP32 projection."""
+
+    @staticmethod
+    def forward(ctx, projected, alpha_pre, alpha_post, alpha_res, bias, eps, iterations):
+        flat = projected.reshape(-1, 24).contiguous()
+        prefix = projected.shape[:-1]
+        pre = projected.new_empty((*prefix, 4))
+        post = torch.empty_like(pre)
+        res = projected.new_empty((*prefix, 4, 4))
+        init = torch.empty_like(res)
+        _finish_coefficients[(flat.size(0),)](
+            flat,
+            None,
+            alpha_pre,
+            alpha_post,
+            alpha_res,
+            bias,
+            pre,
+            post,
+            res,
+            init,
+            eps,
+            iterations,
+        )
+        ctx.save_for_backward(flat, alpha_pre, alpha_post, alpha_res, pre, post, init)
+        ctx.constants = eps, iterations
+        return pre, post, res
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_pre, grad_post, grad_res):
+        flat, ap, ao, ar, pre, post, init = ctx.saved_tensors
+        eps, iterations = ctx.constants
+        logits_grad = _triton_sinkhorn_bwd(grad_res, init, iterations, eps)
+        gp, _, dap, dao, dar, dbias = _coeff_vjp(
+            grad_pre, grad_post, logits_grad, pre, post, flat, None, ap, ao, ar, eps
+        )
+        return gp.view(*pre.shape[:-1], 24), dap, dao, dar, dbias, None, None
 
 
 @triton.jit
