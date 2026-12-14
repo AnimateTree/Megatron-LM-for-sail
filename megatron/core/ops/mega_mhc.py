@@ -197,13 +197,25 @@ def _coeff_vjp(gpre, gpost, gres, pre, post, proj, inv, ap, ao, ar, eps):
 
 @triton.jit
 def _stream_grad(
-    token, col, valid, gm, Z, PREV, GZ, GPROJ, GVAR, DPREV, j: tl.constexpr, D: tl.constexpr
+    token,
+    col,
+    valid,
+    gm,
+    Z,
+    PREV,
+    GZ,
+    GPROJ,
+    GVAR,
+    PART,
+    part_base,
+    j: tl.constexpr,
+    D: tl.constexpr,
 ):
     # BF16 rounding follows the residual, aggregate, then mapping gradient additions.
     idx = (token * 4 + j) * D + col
     z = tl.load(Z + idx, valid, 0).to(tl.float32)
-    dpre = tl.sum((z * gm).to(tl.bfloat16).to(tl.float32), 0).to(tl.bfloat16)
-    tl.store(DPREV + token * 4 + j, dpre)
+    dpre = tl.sum((z * gm).to(tl.bfloat16).to(tl.float32), 0)
+    tl.store(PART + part_base + j, dpre)
     map_grad = (tl.load(GPROJ + idx, valid, 0) + z * tl.load(GVAR + token) / (4 * D)).to(
         tl.bfloat16
     )
@@ -220,6 +232,34 @@ def _stream_grad(
 
 
 @triton.jit
+def _norm_factors(MIX, NINV, GAMMA, GY, CORR, DG, D: tl.constexpr, B: tl.constexpr):
+    # Compute the row-wide RMSNorm correction once before tiling the residual adjoints.
+    token = tl.program_id(0)
+    c = tl.arange(0, B)
+    mask = c < D
+    idx = token * D + c
+    m = tl.load(MIX + idx, mask, 0).to(tl.float32)
+    gy = tl.load(GY + idx, mask, 0).to(tl.float32)
+    inv = tl.load(NINV + token)
+    gm = gy * tl.load(GAMMA + c, mask, 0).to(tl.float32)
+    tl.store(CORR + token, tl.sum(gm * (m * inv), 0) / D)
+    tl.store(DG + idx, gy * m * inv, mask)
+
+
+@triton.jit
+def _combine_parts(PART, DPREV, DPOST, DRES, TILES: tl.constexpr, B: tl.constexpr):
+    token = tl.program_id(0)
+    tiles = tl.arange(0, B)
+    c = tl.arange(0, 32)
+    idx = (token * TILES + tiles[:, None]) * 24 + c[None, :]
+    value = tl.sum(tl.load(PART + idx, (tiles[:, None] < TILES) & (c[None, :] < 24), 0), 0)
+    # The aggregate's reduction returns a BF16 activation gradient before casting to FP32.
+    tl.store(DPREV + token * 4 + c, value.to(tl.bfloat16).to(tl.float32), c < 4)
+    tl.store(DPOST + token * 4 + c - 4, value, (c >= 4) & (c < 8))
+    tl.store(DRES + token * 16 + c - 8, value, (c >= 8) & (c < 24))
+
+
+@triton.jit
 def _merge_vjp(
     Z,
     MIX,
@@ -230,40 +270,40 @@ def _merge_vjp(
     GZ,
     GPROJ,
     GVAR,
-    DPREV,
-    DG,
+    PART,
+    CORR,
     R,
     BRANCH,
     RES,
     POST,
     DR,
     DBRANCH,
-    DRES,
-    DPOST,
+    TILES: tl.constexpr,
     D: tl.constexpr,
     B: tl.constexpr,
 ):
     token = tl.program_id(0)
-    col = tl.arange(0, B)
+    tile = tl.program_id(1)
+    col = tile * B + tl.arange(0, B)
+    part_base = (token * TILES + tile) * 24
     valid = col < D
     base = token * D + col
     m = tl.load(MIX + base, valid, 0).to(tl.float32)
     v = tl.load(NINV + token)
     gy = tl.load(GY + base, valid, 0).to(tl.float32)
-    tl.store(DG + base, gy * m * v, valid)
     gm = gy * tl.load(GAMMA + col, valid, 0).to(tl.float32)
-    gm = ((gm - (m * v) * tl.sum(gm * (m * v), 0) / D) * v).to(tl.bfloat16).to(tl.float32)
-    # Consume each rounded stream gradient on chip for both the input and weight adjoints.
+    gm = ((gm - (m * v) * tl.load(CORR + token)) * v).to(tl.bfloat16).to(tl.float32)
+    # Reuse the four rounded gradients while their hidden slice is on chip.
     stream_grads = ()
     for j in tl.static_range(4):
         stream_grads += (
-            _stream_grad(token, col, valid, gm, Z, PREV, GZ, GPROJ, GVAR, DPREV, j, D),
+            _stream_grad(token, col, valid, gm, Z, PREV, GZ, GPROJ, GVAR, PART, part_base, j, D),
         )
     x = tl.load(BRANCH + base, valid, 0).to(tl.float32)
     grad_branch = tl.full((B,), 0, tl.float32)
     for j in tl.static_range(4):
         grad = stream_grads[j]
-        tl.store(DPOST + token * 4 + j, tl.sum(grad * x, 0))
+        tl.store(PART + part_base + 4 + j, tl.sum(grad * x, 0))
         grad_branch += tl.load(POST + token * 4 + j) * grad
     tl.store(DBRANCH + base, grad_branch, valid)
     for i in tl.static_range(4):
@@ -273,7 +313,7 @@ def _merge_vjp(
         for j in tl.static_range(4):
             grad = stream_grads[j]
             weight_idx = token * 16 + i * 4 + j
-            tl.store(DRES + weight_idx, tl.sum(grad * residual, 0))
+            tl.store(PART + part_base + 8 + i * 4 + j, tl.sum(grad * residual, 0))
             grad_residual += tl.load(RES + weight_idx) * grad
         tl.store(DR + idx, grad_residual, valid)
 
@@ -415,29 +455,48 @@ class _MegaBoundary(torch.autograd.Function):
             torch.empty_like, (residual, branch, res_mix, post_mix, shifted_mix)
         )
         grad_gamma_rows = torch.empty((tokens, width), device=residual.device, dtype=torch.float32)
-        _merge_vjp[(tokens,)](
+        block = min(1024, triton.next_power_of_2(width))
+        # Each tile emits 4 shifted, 4 post and 16 residual FP32 partial sums.
+        tiles = triton.cdiv(width, block)
+        corr = projection.new_empty(tokens)
+        parts = projection.new_empty(tokens, tiles, 24)
+        grad_normalized = grad_normalized.contiguous()
+        _norm_factors[(tokens,)](
+            mixed,
+            norm_inv_rms,
+            gamma,
+            grad_normalized,
+            corr,
+            grad_gamma_rows,
+            width,
+            triton.next_power_of_2(width),
+            num_warps=8,
+        )
+        _merge_vjp[(tokens, tiles)](
             updated,
             mixed,
             norm_inv_rms,
             shifted_mix,
             gamma,
-            grad_normalized.contiguous(),
+            grad_normalized,
             grad_updated.contiguous(),
             grad_projection_input,
             grad_variance,
-            grad_shifted,
-            grad_gamma_rows,
+            parts,
+            corr,
             residual,
             branch,
             res_mix,
             post_mix,
             grad_residual,
             grad_branch,
-            grad_res_mix,
-            grad_post_mix,
+            tiles,
             width,
-            triton.next_power_of_2(width),
-            num_warps=8,
+            block,
+            num_warps=4,
+        )
+        _combine_parts[(tokens,)](
+            parts, grad_shifted, grad_post_mix, grad_res_mix, tiles, triton.next_power_of_2(tiles)
         )
         return (
             grad_residual.view_as(residual),
