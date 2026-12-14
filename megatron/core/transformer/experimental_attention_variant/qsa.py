@@ -1560,11 +1560,35 @@ class QSASelfAttention(SelfAttention):
 
         # Pass 2 (grad into the indexer): student scores recomputed at the selected
         # blocks only, chunked, against the reduced+normalized teacher.
-        kl_sum = torch.zeros((), device=order.device, dtype=torch.float32)
-        valid_rows = torch.zeros((), device=order.device, dtype=torch.float32)
         bk_bt = selection.block_keys.permute(1, 0, 2)  # [b, n_blocks_total, d_idx]
         d_idx = bk_bt.shape[-1]
         q_idx_all = selection.q.permute(1, 0, 2, 3)  # [b, s, nh, d_idx]
+        if (
+            impl == "layout"
+            and os.environ.get("QSA_PPU_FAST_STUDENT", "1") == "1"
+            and q_idx_all.is_cuda
+            and bk_bt.is_cuda
+            and q_idx_all.dtype == torch.bfloat16
+            and bk_bt.dtype == torch.bfloat16
+        ):
+            from megatron.core.transformer.experimental_attention_variant.ops.ppu_qsa_indexer_loss import (  # pylint: disable=line-too-long
+                ppu_qsa_indexer_student,
+            )
+
+            return ppu_qsa_indexer_student(
+                q_idx_all,
+                bk_bt,
+                order,
+                picked,
+                targets,
+                loss_coeff,
+                block_offsets=selection.block_offsets,
+                causal_prefix=causal_prefix,
+                compress_ratio=r,
+            )
+
+        kl_sum = torch.zeros((), device=order.device, dtype=torch.float32)
+        valid_rows = torch.zeros((), device=order.device, dtype=torch.float32)
         for c0 in range(0, s, chunk):
             c1 = min(c0 + chunk, s)
             order_c = order[:, c0:c1]
