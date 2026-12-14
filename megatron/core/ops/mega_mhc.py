@@ -11,17 +11,17 @@ import torch
 import triton
 import triton.language as tl
 
-from megatron.core.fusions.fused_mhc_kernels import _triton_h_post_bda_bwd, _triton_sinkhorn_bwd
+from megatron.core.fusions.fused_mhc_kernels import _triton_sinkhorn_bwd
 from megatron.core.utils import ensure_params_ready
 
 
 @triton.jit
 def _update(token, col, branch, r0, r1, r2, r3, POST, RES, Z, J: tl.constexpr, D: tl.constexpr):
     v = branch * tl.load(POST + token * 4 + J)
-    v = tl.fma(r0, tl.load(RES + token * 16 + J), v)
-    v = tl.fma(r1, tl.load(RES + token * 16 + 4 + J), v)
-    v = tl.fma(r2, tl.load(RES + token * 16 + 8 + J), v)
-    v = tl.fma(r3, tl.load(RES + token * 16 + 12 + J), v)
+    v = v + r0 * tl.load(RES + token * 16 + J)
+    v = v + r1 * tl.load(RES + token * 16 + 4 + J)
+    v = v + r2 * tl.load(RES + token * 16 + 8 + J)
+    v = v + r3 * tl.load(RES + token * 16 + 12 + J)
     rounded = v.to(tl.bfloat16)
     tl.store(Z + (token * 4 + J) * D + col, rounded, col < D)
     return rounded.to(tl.float32)
@@ -60,9 +60,9 @@ def _update_and_normalize(
     z3 = _update(token, col, branch, r0, r1, r2, r3, POST, RES, Z, 3, D)
     pre = PREV + token * 4
     mixed = z0 * tl.load(pre)
-    mixed = tl.fma(z1, tl.load(pre + 1), mixed)
-    mixed = tl.fma(z2, tl.load(pre + 2), mixed)
-    mixed = tl.fma(z3, tl.load(pre + 3), mixed).to(tl.bfloat16).to(tl.float32)
+    mixed = mixed + z1 * tl.load(pre + 1)
+    mixed = mixed + z2 * tl.load(pre + 2)
+    mixed = (mixed + z3 * tl.load(pre + 3)).to(tl.bfloat16).to(tl.float32)
     norm_inv = tl.rsqrt(tl.sum(mixed * mixed, 0) / D + NORM_EPS)
     tl.store(MIX + token * D + col, mixed, valid)
     tl.store(NINV + token, norm_inv)
@@ -96,36 +96,152 @@ def _finish_coefficients(
     tl.store(NEWRES + addr, matrix)
 
 
-@torch.compile
-def _coeff_vjp(gpre, gpost, gres, pre, post, proj, inv, ap, ao, ar, eps):
-    """Differentiate the gating nonlinearities, projection scaling and mapping RMS."""
-    sig = pre.reshape(-1, 4) - eps
-    twice = post.reshape(-1, 4)
-    g = torch.cat(
-        (
-            gpre.reshape(-1, 4) * sig * (1 - sig),
-            gpost.reshape(-1, 4) * twice * (1 - twice * 0.5),
-            gres.reshape(-1, 16),
-        ),
-        1,
+@triton.jit
+def _coefficient_partials(
+    GPRE,
+    GPOST,
+    GRES,
+    PRE,
+    POST,
+    PROJ,
+    INV,
+    AP,
+    AO,
+    AR,
+    DPROJ,
+    DVAR,
+    PART,
+    T: tl.constexpr,
+    EPS: tl.constexpr,
+    BT: tl.constexpr,
+):
+    # Reduce scaled-logit adjoints for each token and parameter partials per token tile.
+    block = tl.program_id(0)
+    t = block * BT + tl.arange(0, BT)
+    c = tl.arange(0, 32)
+    valid = t[:, None] < T
+    idx = t[:, None] * 4 + c[None, :] % 4
+    p = tl.load(PRE + idx, valid, 0) - EPS
+    q = tl.load(POST + idx, valid, 0)
+    pre_vjp = tl.load(GPRE + idx, valid, 0) * p * (1 - p)
+    post_vjp = tl.load(GPOST + idx, valid, 0) * q * (1 - q * 0.5)
+    rs = tl.load(
+        GRES + t[:, None] * 16 + tl.maximum(c[None, :] - 8, 0), valid & (c[None, :] < 24), 0
     )
-    a = torch.cat((ap.expand(4), ao.expand(4), ar.expand(16)))
-    normalized = proj * inv
-    da = (g * normalized).sum(0)
-    gn = g * a
+    g = tl.where(c[None, :] < 4, pre_vjp, tl.where(c[None, :] < 8, post_vjp, rs))
+    idx = t[:, None] * 24 + c[None, :]
+    proj = tl.load(PROJ + idx, valid & (c[None, :] < 24), 0)
+    inv = tl.load(INV + t, t < T, 0)
+    alpha = tl.where(c < 4, tl.load(AP), tl.where(c < 8, tl.load(AO), tl.load(AR)))
+    scaled = g * alpha[None, :]
+    tl.store(DPROJ + idx, scaled * inv[:, None], valid & (c[None, :] < 24))
+    tl.store(DVAR + t, -tl.sum(scaled * proj, 1) * inv * inv * inv, t < T)
+    tl.store(PART + block * 48 + c, tl.sum(g, 0), c < 24)
+    tl.store(PART + block * 48 + 24 + c, tl.sum(g * (proj * inv[:, None]), 0), c < 24)
+
+
+@triton.jit
+def _reduce_coefficients(PART, DBIAS, DAP, DAO, DAR, N: tl.constexpr, B: tl.constexpr):
+    block = tl.arange(0, B)
+    c = tl.arange(0, 32)
+    idx = block[:, None] * 48 + c[None, :]
+    valid = (block[:, None] < N) & (c[None, :] < 24)
+    bias = tl.sum(tl.load(PART + idx, valid, 0), 0)
+    scale = tl.sum(tl.load(PART + idx + 24, valid, 0), 0)
+    tl.store(DBIAS + c, bias, c < 24)
+    tl.store(DAP, tl.sum(tl.where(c < 4, scale, 0), 0))
+    tl.store(DAO, tl.sum(tl.where((c >= 4) & (c < 8), scale, 0), 0))
+    tl.store(DAR, tl.sum(tl.where(c >= 8, scale, 0), 0))
+
+
+def _coeff_vjp(gpre, gpost, gres, pre, post, proj, inv, ap, ao, ar, eps):
+    t = proj.size(0)
+    blocks = triton.cdiv(t, 32)
+    part = proj.new_empty(blocks, 48)
+    gp = torch.empty_like(proj)
+    gv = proj.new_empty(t)
+    dap, dao, dar = map(torch.empty_like, (ap, ao, ar))
+    bias = proj.new_empty(24)
+    _coefficient_partials[(blocks,)](
+        gpre.contiguous(),
+        gpost.contiguous(),
+        gres,
+        pre,
+        post,
+        proj,
+        inv,
+        ap,
+        ao,
+        ar,
+        gp,
+        gv,
+        part,
+        t,
+        eps,
+        32,
+    )
+    # Limit the size of a single Triton reduction program on very long local sequences.
+    if blocks > 1024:
+        bias, scales = part.view(blocks, 2, 24).sum(0).unbind()
+        return (
+            gp,
+            gv,
+            scales[:4].sum().reshape_as(ap),
+            scales[4:8].sum().reshape_as(ao),
+            scales[8:].sum().reshape_as(ar),
+            bias,
+        )
+    _reduce_coefficients[(1,)](part, bias, dap, dao, dar, blocks, triton.next_power_of_2(blocks))
+    return gp, gv, dap, dao, dar, bias
+
+
+@triton.jit
+def _stream_grad(
+    token, col, valid, gm, Z, PREV, GZ, GPROJ, GVAR, DPREV, j: tl.constexpr, D: tl.constexpr
+):
+    # BF16 rounding follows the residual, aggregate, then mapping gradient additions.
+    idx = (token * 4 + j) * D + col
+    z = tl.load(Z + idx, valid, 0).to(tl.float32)
+    dpre = tl.sum((z * gm).to(tl.bfloat16).to(tl.float32), 0).to(tl.bfloat16)
+    tl.store(DPREV + token * 4 + j, dpre)
+    map_grad = (tl.load(GPROJ + idx, valid, 0) + z * tl.load(GVAR + token) / (4 * D)).to(
+        tl.bfloat16
+    )
+    mix_grad = (gm * tl.load(PREV + token * 4 + j)).to(tl.bfloat16)
+    direct = tl.load(GZ + idx, valid, 0).to(tl.float32)
     return (
-        gn * inv,
-        -(gn * proj).sum(1) * inv.flatten().pow(3),
-        da[:4].sum().view_as(ap),
-        da[4:8].sum().view_as(ao),
-        da[8:].sum().view_as(ar),
-        g.sum(0),
+        (
+            (direct + mix_grad.to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+            + map_grad.to(tl.float32)
+        )
+        .to(tl.bfloat16)
+        .to(tl.float32)
     )
 
 
 @triton.jit
 def _merge_vjp(
-    Z, MIX, NINV, PREV, GAMMA, GY, GZ, GPROJ, GVAR, DZ, DPREV, DG, D: tl.constexpr, B: tl.constexpr
+    Z,
+    MIX,
+    NINV,
+    PREV,
+    GAMMA,
+    GY,
+    GZ,
+    GPROJ,
+    GVAR,
+    DPREV,
+    DG,
+    R,
+    BRANCH,
+    RES,
+    POST,
+    DR,
+    DBRANCH,
+    DRES,
+    DPOST,
+    D: tl.constexpr,
+    B: tl.constexpr,
 ):
     token = tl.program_id(0)
     col = tl.arange(0, B)
@@ -137,23 +253,29 @@ def _merge_vjp(
     tl.store(DG + base, gy * m * v, valid)
     gm = gy * tl.load(GAMMA + col, valid, 0).to(tl.float32)
     gm = ((gm - (m * v) * tl.sum(gm * (m * v), 0) / D) * v).to(tl.bfloat16).to(tl.float32)
+    # Consume each rounded stream gradient on chip for both the input and weight adjoints.
+    stream_grads = ()
     for j in tl.static_range(4):
-        idx = (token * 4 + j) * D + col
-        z = tl.load(Z + idx, valid, 0).to(tl.float32)
-        tl.store(
-            DPREV + token * 4 + j,
-            tl.sum((z * gm).to(tl.bfloat16).to(tl.float32), 0).to(tl.bfloat16),
+        stream_grads += (
+            _stream_grad(token, col, valid, gm, Z, PREV, GZ, GPROJ, GVAR, DPREV, j, D),
         )
-        # Match BF16 rounding of the direct + aggregate + mapping gradient chain.
-        gx1 = (tl.load(GPROJ + idx, valid, 0) + z * tl.load(GVAR + token) / (4 * D)).to(tl.bfloat16)
-        gx2 = (gm * tl.load(PREV + token * 4 + j)).to(tl.bfloat16)
-        gx0 = tl.load(GZ + idx, valid, 0)
-        tl.store(
-            DZ + idx,
-            (gx0.to(tl.float32) + gx2.to(tl.float32)).to(tl.bfloat16).to(tl.float32)
-            + gx1.to(tl.float32),
-            valid,
-        )
+    x = tl.load(BRANCH + base, valid, 0).to(tl.float32)
+    grad_branch = tl.full((B,), 0, tl.float32)
+    for j in tl.static_range(4):
+        grad = stream_grads[j]
+        tl.store(DPOST + token * 4 + j, tl.sum(grad * x, 0))
+        grad_branch += tl.load(POST + token * 4 + j) * grad
+    tl.store(DBRANCH + base, grad_branch, valid)
+    for i in tl.static_range(4):
+        idx = (token * 4 + i) * D + col
+        residual = tl.load(R + idx, valid, 0).to(tl.float32)
+        grad_residual = tl.full((B,), 0, tl.float32)
+        for j in tl.static_range(4):
+            grad = stream_grads[j]
+            weight_idx = token * 16 + i * 4 + j
+            tl.store(DRES + weight_idx, tl.sum(grad * residual, 0))
+            grad_residual += tl.load(RES + weight_idx) * grad
+        tl.store(DR + idx, grad_residual, valid)
 
 
 class _MegaBoundary(torch.autograd.Function):
@@ -289,7 +411,9 @@ class _MegaBoundary(torch.autograd.Function):
         with torch.autocast(device_type=residual.device.type, enabled=False):
             grad_weight = grad_projection.T @ updated.reshape(tokens, 4 * width).float()
             grad_projection_input = grad_projection @ mapping_weight
-        grad_streams, grad_shifted = torch.empty_like(updated), torch.empty_like(shifted_mix)
+        grad_residual, grad_branch, grad_res_mix, grad_post_mix, grad_shifted = map(
+            torch.empty_like, (residual, branch, res_mix, post_mix, shifted_mix)
+        )
         grad_gamma_rows = torch.empty((tokens, width), device=residual.device, dtype=torch.float32)
         _merge_vjp[(tokens,)](
             updated,
@@ -301,15 +425,19 @@ class _MegaBoundary(torch.autograd.Function):
             grad_updated.contiguous(),
             grad_projection_input,
             grad_variance,
-            grad_streams,
             grad_shifted,
             grad_gamma_rows,
+            residual,
+            branch,
+            res_mix,
+            post_mix,
+            grad_residual,
+            grad_branch,
+            grad_res_mix,
+            grad_post_mix,
             width,
             triton.next_power_of_2(width),
             num_warps=8,
-        )
-        grad_res_mix, grad_residual, grad_post_mix, grad_branch, _ = _triton_h_post_bda_bwd(
-            grad_streams, res_mix, residual.unflatten(-1, (4, width)), post_mix, branch, None
         )
         return (
             grad_residual.view_as(residual),
