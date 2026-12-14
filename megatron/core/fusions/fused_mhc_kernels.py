@@ -437,6 +437,21 @@ if _TRITON_AVAILABLE:
             mask=mask_2d,
         )
 
+    @triton.jit
+    def _four_stream_aggregate_vjp(DY, X, H, DX, DH, D: tl.constexpr, B: tl.constexpr):
+        token = tl.program_id(0)
+        stream = tl.program_id(1)
+        col = tl.arange(0, B)
+        valid = col < D
+        row = token * 4 + stream
+        grad = tl.load(DY + token * D + col, valid, 0).to(tl.float32)
+        x = tl.load(X + row * D + col, valid, 0).to(tl.float32)
+        h = tl.load(H + row)
+        tl.store(DX + row * D + col, grad * h, valid)
+        # Eager multiplies the two BF16 activations and returns a BF16 sum.
+        product = (grad * x).to(tl.bfloat16).to(tl.float32)
+        tl.store(DH + row, tl.sum(product, 0).to(tl.bfloat16).to(tl.float32))
+
     def _triton_h_aggregate_fwd(x: Tensor, h_pre: Tensor) -> Tensor:
         s, b, n, C = x.shape
         sb = s * b
@@ -3145,6 +3160,26 @@ class FusedHAggregate(torch.autograd.Function):
         return grad_x, grad_h_pre, None
 
 
+class _FourStreamAggregate(FusedHAggregate):
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_output):
+        x, h = ctx.saved_tensors
+        dx, dh = torch.empty_like(x), torch.empty_like(h)
+        width = x.size(-1)
+        _four_stream_aggregate_vjp[(h.numel() // 4, 4)](
+            grad_output.contiguous(),
+            x,
+            h,
+            dx,
+            dh,
+            width,
+            triton.next_power_of_2(width),
+            num_warps=8,
+        )
+        return dx, dh, None
+
+
 class FusedHPostBDA(torch.autograd.Function):
     """H_post_bda dispatched according to the configured backend policy."""
 
@@ -3213,9 +3248,27 @@ def fused_sinkhorn(
     return native_sinkhorn(input_logits, num_iterations, eps)
 
 
-def fused_h_aggregate(x: Tensor, h_pre: Tensor, *, backend: MHCBackend = "auto") -> Tensor:
+def fused_h_aggregate(
+    x: Tensor, h_pre: Tensor, *, backend: MHCBackend = "auto", triton_backward: bool = False
+) -> Tensor:
     """Aggregate n streams into one according to the configured backend policy."""
     _validate_mhc_backend(backend)
+    if (
+        triton_backward
+        and backend == "triton"
+        and _backend_uses_triton(backend)
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and h_pre.dtype == torch.float32
+        and x.size(-2) == 4
+        and 0 < x.size(-1) <= 8192
+        and 0 < x.numel() < 2**31
+        and x.is_contiguous()
+        and h_pre.is_contiguous()
+        and h_pre.shape == x.shape[:-1]
+        and torch.is_grad_enabled()
+    ):
+        return _FourStreamAggregate.apply(x, h_pre, backend)
     if _backend_uses_triton(backend) or _backend_uses_cutile(backend):
         return FusedHAggregate.apply(x, h_pre, backend)
     return native_h_aggregate(x, h_pre)

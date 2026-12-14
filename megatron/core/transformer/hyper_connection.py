@@ -15,7 +15,7 @@ from torch import Tensor
 
 from megatron.core._rank_utils import log_single_rank
 from megatron.core.component_nvtx import component
-from megatron.core.env_flags import FALSE_VALUES, TRUE_VALUES
+from megatron.core.env_flags import FALSE_VALUES, TRUE_VALUES, env_flag
 from megatron.core.tensor_parallel.random import CheckpointWithoutOutputManager
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.residual_recompute_plan import (
@@ -476,7 +476,16 @@ class HyperConnectionModule(MegatronModule):
             backend = config.mhc_fused_backend
             log_fused_mhc_backend_once(backend)
             self._sinkhorn_op = partial(fused_sinkhorn, backend=backend)
-            self._h_aggregate_op = partial(fused_h_aggregate, backend=backend)
+            self._h_aggregate_op = partial(
+                fused_h_aggregate,
+                backend=backend,
+                triton_backward=(
+                    self.single_pass
+                    and self.n == 4
+                    and backend == "triton"
+                    and env_flag("MCORE_MHC_TRITON_AGGREGATE_BWD", False)
+                ),
+            )
             self._h_post_bda_op = partial(fused_h_post_bda, backend=backend)
             self._proj_rms_compute_h_op = partial(fused_proj_rms_compute_h, backend=backend)
             # The cuTile kernels build (tile_m, n) tiles, and cuTile tile dimensions must be powers
