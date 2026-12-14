@@ -1,8 +1,9 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Experimental BF16 training seam for two successive single-pass mHC sublayers.
 
-The residual update and RMSNorm share a program per token. A separate matrix
-multiplication reuses mapping weights across tokens before Sinkhorn.
+The residual update and stream aggregation use the regular Triton kernels to
+preserve their BF16 rounding. A per-token kernel prepares the FP32 mapping
+input and applies RMSNorm before the mapping GEMM and Sinkhorn iterations.
 The layout follows HyperConnectionModule (source, destination residual matrix).
 The mixed activation is rounded to BF16 before the pre-norm, as in training.
 """
@@ -11,31 +12,27 @@ import torch
 import triton
 import triton.language as tl
 
-from megatron.core.fusions.fused_mhc_kernels import _triton_sinkhorn_bwd
-from megatron.core.utils import ensure_params_ready
+from megatron.core.fusions.fused_mhc_kernels import (
+    _triton_h_aggregate_fwd,
+    _triton_h_post_bda_fwd,
+    _triton_sinkhorn_bwd,
+)
+from megatron.core.utils import ensure_params_ready, is_te_min_version
+
+try:
+    from transformer_engine_torch import rmsnorm_bwd as _te_rmsnorm_bwd
+except ImportError:
+    _te_rmsnorm_bwd = None
+else:
+    if not is_te_min_version("2.21.0"):
+        _te_rmsnorm_bwd = None
 
 
 @triton.jit
-def _update(token, col, branch, r0, r1, r2, r3, POST, RES, Z, J: tl.constexpr, D: tl.constexpr):
-    v = branch * tl.load(POST + token * 4 + J)
-    v = v + r0 * tl.load(RES + token * 16 + J)
-    v = v + r1 * tl.load(RES + token * 16 + 4 + J)
-    v = v + r2 * tl.load(RES + token * 16 + 8 + J)
-    v = v + r3 * tl.load(RES + token * 16 + 12 + J)
-    rounded = v.to(tl.bfloat16)
-    tl.store(Z + (token * 4 + J) * D + col, rounded, col < D)
-    return rounded.to(tl.float32)
-
-
-@triton.jit
-def _update_and_normalize(
-    R,
-    BRANCH,
-    RES,
-    POST,
-    PREV,
-    GAMMA,
+def _normalize_updated(
     Z,
+    Z32,
+    GAMMA,
     Y,
     INV,
     MIX,
@@ -49,22 +46,16 @@ def _update_and_normalize(
     col = tl.arange(0, B)
     valid = col < D
     offset = token * 4 * D + col
-    r0 = tl.load(R + offset, valid, 0).to(tl.float32)
-    r1 = tl.load(R + offset + D, valid, 0).to(tl.float32)
-    r2 = tl.load(R + offset + 2 * D, valid, 0).to(tl.float32)
-    r3 = tl.load(R + offset + 3 * D, valid, 0).to(tl.float32)
-    branch = tl.load(BRANCH + token * D + col, valid, 0).to(tl.float32)
-    z0 = _update(token, col, branch, r0, r1, r2, r3, POST, RES, Z, 0, D)
-    z1 = _update(token, col, branch, r0, r1, r2, r3, POST, RES, Z, 1, D)
-    z2 = _update(token, col, branch, r0, r1, r2, r3, POST, RES, Z, 2, D)
-    z3 = _update(token, col, branch, r0, r1, r2, r3, POST, RES, Z, 3, D)
-    pre = PREV + token * 4
-    mixed = z0 * tl.load(pre)
-    mixed = mixed + z1 * tl.load(pre + 1)
-    mixed = mixed + z2 * tl.load(pre + 2)
-    mixed = (mixed + z3 * tl.load(pre + 3)).to(tl.bfloat16).to(tl.float32)
+    z0 = tl.load(Z + offset, valid, 0).to(tl.float32)
+    z1 = tl.load(Z + offset + D, valid, 0).to(tl.float32)
+    z2 = tl.load(Z + offset + 2 * D, valid, 0).to(tl.float32)
+    z3 = tl.load(Z + offset + 3 * D, valid, 0).to(tl.float32)
+    tl.store(Z32 + offset, z0, valid)
+    tl.store(Z32 + offset + D, z1, valid)
+    tl.store(Z32 + offset + 2 * D, z2, valid)
+    tl.store(Z32 + offset + 3 * D, z3, valid)
+    mixed = tl.load(MIX + token * D + col, valid, 0).to(tl.float32)
     norm_inv = tl.rsqrt(tl.sum(mixed * mixed, 0) / D + NORM_EPS)
-    tl.store(MIX + token * D + col, mixed, valid)
     tl.store(NINV + token, norm_inv)
     gamma = tl.load(GAMMA + col, valid, 0).to(tl.float32)
     tl.store(Y + token * D + col, mixed * norm_inv * gamma, valid)
@@ -279,8 +270,8 @@ def _stream_grad(
 
 
 @triton.jit
-def _norm_factors(MIX, NINV, GAMMA, GY, CORR, DG, D: tl.constexpr, B: tl.constexpr):
-    # Compute the row-wide RMSNorm correction once before tiling the residual adjoints.
+def _rmsnorm_backward(MIX, NINV, GAMMA, GY, GM, DG, D: tl.constexpr, B: tl.constexpr):
+    # Each token supplies one row of partial scale gradients.
     token = tl.program_id(0)
     c = tl.arange(0, B)
     mask = c < D
@@ -289,7 +280,8 @@ def _norm_factors(MIX, NINV, GAMMA, GY, CORR, DG, D: tl.constexpr, B: tl.constex
     gy = tl.load(GY + idx, mask, 0).to(tl.float32)
     inv = tl.load(NINV + token)
     gm = gy * tl.load(GAMMA + c, mask, 0).to(tl.float32)
-    tl.store(CORR + token, tl.sum(gm * (m * inv), 0) / D)
+    correction = tl.sum(gm * (m * inv), 0) / D
+    tl.store(GM + idx, (gm - (m * inv) * correction) * inv, mask)
     tl.store(DG + idx, gy * m * inv, mask)
 
 
@@ -309,16 +301,12 @@ def _combine_parts(PART, DPREV, DPOST, DRES, TILES: tl.constexpr, B: tl.constexp
 @triton.jit
 def _merge_vjp(
     Z,
-    MIX,
-    NINV,
     PREV,
-    GAMMA,
-    GY,
+    GM,
     GZ,
     GPROJ,
     GVAR,
     PART,
-    CORR,
     R,
     BRANCH,
     RES,
@@ -335,11 +323,7 @@ def _merge_vjp(
     part_base = (token * TILES + tile) * 24
     valid = col < D
     base = token * D + col
-    m = tl.load(MIX + base, valid, 0).to(tl.float32)
-    v = tl.load(NINV + token)
-    gy = tl.load(GY + base, valid, 0).to(tl.float32)
-    gm = gy * tl.load(GAMMA + col, valid, 0).to(tl.float32)
-    gm = ((gm - (m * v) * tl.load(CORR + token)) * v).to(tl.bfloat16).to(tl.float32)
+    gm = tl.load(GM + base, valid, 0).to(tl.float32)
     # Reuse the four rounded gradients while their hidden slice is on chip.
     stream_grads = ()
     for j in tl.static_range(4):
@@ -386,28 +370,34 @@ class _MegaBoundary(torch.autograd.Function):
         iters,
     ):
         tokens, width = branch.numel() // branch.size(-1), branch.size(-1)
-        updated, normalized, pre, next_post, next_res = map(
-            torch.empty_like, (residual, branch, shifted_mix, post_mix, res_mix)
+        normalized, pre, next_post, next_res = map(
+            torch.empty_like, (branch, shifted_mix, post_mix, res_mix)
         )
 
         def fp(*shape):
             return torch.empty(shape, device=residual.device, dtype=torch.float32)
 
-        projection, mapping_inv_rms, mixed, norm_inv_rms, sinkhorn_init = (
+        projection, mapping_inv_rms, norm_inv_rms, sinkhorn_init = (
             fp(tokens, 24),
             fp(tokens, 1),
-            torch.empty_like(branch),
             fp(tokens),
             torch.empty_like(res_mix),
         )
-        _update_and_normalize[(tokens,)](
-            residual,
-            branch,
+        updated = _triton_h_post_bda_fwd(
             res_mix,
+            residual.view(*branch.shape[:-1], 4, width),
             post_mix,
-            shifted_mix,
-            gamma,
+            branch,
+            None,
+            output_dtype=branch.dtype,
+        ).view_as(residual)
+        mixed = _triton_h_aggregate_fwd(updated.view(*branch.shape[:-1], 4, width), shifted_mix)
+        # Prepare the wide FP32 GEMM operand while the BF16 residual is in registers.
+        fp32_updated = fp(tokens, 4 * width)
+        _normalize_updated[(tokens,)](
             updated,
+            fp32_updated,
+            gamma,
             normalized,
             mapping_inv_rms,
             mixed,
@@ -419,7 +409,7 @@ class _MegaBoundary(torch.autograd.Function):
             num_warps=8,
         )
         with torch.autocast(device_type=residual.device.type, enabled=False):
-            torch.mm(updated.view(tokens, 4 * width).float(), mapping_weight.T, out=projection)
+            torch.mm(fp32_updated, mapping_weight.T, out=projection)
         _finish_coefficients[(tokens,)](
             projection,
             mapping_inv_rms,
@@ -501,36 +491,42 @@ class _MegaBoundary(torch.autograd.Function):
         grad_residual, grad_branch, grad_res_mix, grad_post_mix, grad_shifted = map(
             torch.empty_like, (residual, branch, res_mix, post_mix, shifted_mix)
         )
-        grad_gamma_rows = torch.empty((tokens, width), device=residual.device, dtype=torch.float32)
-        block = min(1024, triton.next_power_of_2(width))
-        # Each tile emits 4 shifted, 4 post and 16 residual FP32 partial sums.
-        tiles = triton.cdiv(width, block)
-        corr = projection.new_empty(tokens)
-        parts = projection.new_empty(tokens, tiles, 24)
         grad_normalized = grad_normalized.contiguous()
-        _norm_factors[(tokens,)](
-            mixed,
-            norm_inv_rms,
-            gamma,
-            grad_normalized,
-            corr,
-            grad_gamma_rows,
-            width,
-            triton.next_power_of_2(width),
-            num_warps=8,
-        )
+        if _te_rmsnorm_bwd is not None and width % 16 == 0:
+            grad_mixed, grad_gamma = _te_rmsnorm_bwd(
+                grad_normalized.view(tokens, width),
+                mixed.view(tokens, width),
+                norm_inv_rms,
+                gamma,
+                0,
+                False,
+            )
+        else:
+            grad_mixed = torch.empty_like(mixed)
+            grad_gamma_rows = projection.new_empty(tokens, width)
+            _rmsnorm_backward[(tokens,)](
+                mixed,
+                norm_inv_rms,
+                gamma,
+                grad_normalized,
+                grad_mixed,
+                grad_gamma_rows,
+                width,
+                triton.next_power_of_2(width),
+                num_warps=8,
+            )
+            grad_gamma = grad_gamma_rows.sum(0).to(gamma.dtype)
+        block = min(1024, triton.next_power_of_2(width))
+        tiles = triton.cdiv(width, block)
+        parts = projection.new_empty(tokens, tiles, 24)
         _merge_vjp[(tokens, tiles)](
             updated,
-            mixed,
-            norm_inv_rms,
             shifted_mix,
-            gamma,
-            grad_normalized,
+            grad_mixed,
             grad_updated.contiguous(),
             grad_projection_input,
             grad_variance,
             parts,
-            corr,
             residual,
             branch,
             res_mix,
@@ -556,7 +552,7 @@ class _MegaBoundary(torch.autograd.Function):
             dao,
             dar,
             dbias,
-            grad_gamma_rows.sum(0).to(gamma.dtype),
+            grad_gamma.view_as(gamma),
             None,
             None,
             None,
