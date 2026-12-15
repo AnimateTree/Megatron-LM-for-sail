@@ -1,15 +1,13 @@
-# Adapter from the Megatron QSA block selection to the vendored miles Triton kernel.
-#
-# The kernel (``block_sparse_attention.py``) is vendored from radixark/miles and
-# needs no Blackwell/CuTe support, so it is the PPU path for QSA sparse attention.
-"""QSA sparse attention on the vendored miles Triton kernel (PPU compatible)."""
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+"""Adapt QSA block selections to the Triton block-sparse attention kernel."""
 
 import torch
 
 from .block_sparse_attention import qsa_block_sparse_attention
 
 
-def miles_qsa_sparse_attention(
+def triton_qsa_sparse_attention(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -33,7 +31,7 @@ def miles_qsa_sparse_attention(
     """
     b, s, hq, d = q.shape
     if b != 1:
-        raise NotImplementedError("the miles QSA kernel serves one sequence; got batch %d" % b)
+        raise NotImplementedError("the Triton QSA kernel serves one sequence; got batch %d" % b)
     t = s
     q_f = q.reshape(t, hq, d).contiguous()
     k_f = k.reshape(t, k.shape[2], d).contiguous()
@@ -76,3 +74,7 @@ def miles_qsa_sparse_attention(
         block_size,
     )
     return out.view(b, s, hq, d)
+
+
+# Preserve the public symbol exposed through the legacy transformer.ops module.
+miles_qsa_sparse_attention = triton_qsa_sparse_attention

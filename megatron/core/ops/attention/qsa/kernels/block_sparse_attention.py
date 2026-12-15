@@ -415,8 +415,8 @@ def _tile_mask(
     # Empty tail blocks (first >= T, or last < 0) are clamped onto the grid: the extra tile is harmless
     # because the per-token mask in the kernels still decides membership.
     limit = max(nkt - 1, 0)
-    first_tile = block_first.long().clamp(min=0, max=limit) // bk
-    last_tile = block_last.long().clamp(min=0, max=limit) // bk
+    first_tile = (block_first.long() // bk).clamp(min=0, max=limit)
+    last_tile = (block_last.long() // bk).clamp(min=0, max=limit)
     for off in range(-(-block_size // bk) + 1):
         tile.index_add_(1, torch.minimum(first_tile + off, last_tile), picked)
     return tile > 0

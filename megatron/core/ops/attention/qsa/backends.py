@@ -6,5 +6,8 @@ import os
 
 
 def select_sparse_backend(config):
-    """Keep the legacy environment selection for existing backends."""
-    return os.environ.get("MCORE_QSA_SPARSE_BACKEND", "")
+    """Normalize legacy aliases before capability checks and dispatch."""
+    backend = os.environ.get("MCORE_QSA_SPARSE_BACKEND", "")
+    if backend in ("miles", "miles_triton"):
+        return "triton"
+    return backend

@@ -2,7 +2,7 @@
 
 """Qwen sparse attention over a per-query selection of key blocks.
 
-The Miles adapter consumes [batch, sequence, heads, channels] tensors with
+The Triton adapter consumes [batch, sequence, heads, channels] tensors with
 batch size one. Packed documents supply per-token offsets and inclusive
 causal bounds. Callers own selection metadata and all distributed state.
 """

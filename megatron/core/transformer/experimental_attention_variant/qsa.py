@@ -893,7 +893,7 @@ def _require_qsa_kernel_support(config: TransformerConfig, tp_size: int) -> None
     Checked once, when a QSA layer that uses them is built, so that an unsupported device or
     shape fails with its cause instead of inside a kernel launch.
     """
-    if select_sparse_backend(config) in ("miles", "miles_triton", "ppu_fa3", "fa3"):
+    if select_sparse_backend(config) in ("triton", "ppu_fa3", "fa3"):
         return
     sparse = config.qsa_use_sparse_attention
     fused_loss = config.qsa_indexer_loss_impl == "fused" and bool(config.qsa_indexer_loss_coeff)
@@ -1417,10 +1417,10 @@ class QSASelfAttention(SelfAttention):
                 self.indexer.compress_ratio,
                 cu_seqlens is not None,
             )
-        elif sparse_backend in ("miles", "miles_triton"):
-            from megatron.core.ops.attention.qsa.kernels.miles import miles_qsa_sparse_attention
+        elif sparse_backend == "triton":
+            from megatron.core.ops.attention.qsa.kernels.adapter import triton_qsa_sparse_attention
 
-            core_out = miles_qsa_sparse_attention(
+            core_out = triton_qsa_sparse_attention(
                 q_bt,
                 k_bt,
                 v_bt,

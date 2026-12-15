@@ -1221,9 +1221,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "implementation (impl='cudnn') is not replayed.",
     ),
     KernelEntry(
-        name="miles_qsa_tile_index",
+        name="qsa_tile_index",
         sources=("megatron/core/ops/attention/qsa/kernels/block_sparse_attention.py",),
-        tests=(K + "test_miles_tile_index.py",),
+        tests=(K + "test_qsa_tile_index_replay.py",),
         kind="triton",
         notes="Selected key tile IDs and counts.",
     ),

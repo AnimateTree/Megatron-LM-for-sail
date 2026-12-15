@@ -96,6 +96,15 @@ seq > 2.5k).
    cuDNN's int32 compact-index scratch are `O(T * NB)`: at `T = 131072` the scratch alone is
    16 GiB.
 
+### Triton block-sparse attention
+
+Set `MCORE_QSA_SPARSE_BACKEND=triton` with `--qsa-use-sparse-attention`
+and `--qsa-indexer-loss-impl layout` for the single-batch Triton path.
+The adapter builds a block bitmap for each query. The kernel groups queries
+into tiles and filters individual keys using the bitmap and causal bounds.
+For a packed block, both inclusive token endpoints are converted to key
+tile IDs before clipping to the tile grid.
+
 ## Indexer training (sparse KL)
 
 `qsa_indexer_loss_coeff > 0` enables block-granularity sparse KL distillation
