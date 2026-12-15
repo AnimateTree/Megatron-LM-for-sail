@@ -1449,14 +1449,20 @@ def _conv_silu_backward_kernel(
             g2_seq_id = g1_seq_id
             g1_seq_id = t_seq_id
 
+    # Only the sums are shared across programs. The caller joins the convolution
+    # streams before consuming them, so the adds need no acquire/release ordering.
     d_weight_ptrs = d_weight_accum_ptr + local_chan * d_weight_accum_c_stride
-    tl.atomic_add(d_weight_ptrs, d_w0, mask=chan_mask)
+    tl.atomic_add(d_weight_ptrs, d_w0, mask=chan_mask, sem="relaxed")
     if K_W > 1:
-        tl.atomic_add(d_weight_ptrs + d_weight_accum_w_stride, d_w1, mask=chan_mask)
+        tl.atomic_add(d_weight_ptrs + d_weight_accum_w_stride, d_w1, mask=chan_mask, sem="relaxed")
     if K_W > 2:
-        tl.atomic_add(d_weight_ptrs + 2 * d_weight_accum_w_stride, d_w2, mask=chan_mask)
+        tl.atomic_add(
+            d_weight_ptrs + 2 * d_weight_accum_w_stride, d_w2, mask=chan_mask, sem="relaxed"
+        )
     if K_W > 3:
-        tl.atomic_add(d_weight_ptrs + 3 * d_weight_accum_w_stride, d_w3, mask=chan_mask)
+        tl.atomic_add(
+            d_weight_ptrs + 3 * d_weight_accum_w_stride, d_w3, mask=chan_mask, sem="relaxed"
+        )
 
 
 @triton.autotune(
