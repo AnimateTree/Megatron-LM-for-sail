@@ -17,6 +17,11 @@ from megatron.core.models.engram.distributed_embedding import (
     EPShardedMultiTableEmbedding,
     get_contiguous_row_range,
 )
+from megatron.core.models.engram.engram_cpu import (
+    CPUEmbeddingTable,
+    CPUShardedEmbedding,
+    retain_tables_on_cpu,
+)
 from megatron.training.utils import get_pipeline_prefetched_tokens, prepare_tokens_for_pipeline
 from tests.unit_tests.test_utilities import Utils
 
@@ -204,3 +209,68 @@ def test_variable_lookup_gradients_and_adam_step_match_full_reference(ep_size):
             atol=1e-12,
         )
     torch.testing.assert_close(dense.weight, reference_dense.weight, rtol=1e-12, atol=1e-12)
+
+
+def test_cpu_offload_variable_lookup_matches_full_reference():
+    rank, world_size = _initialize()
+    ep_size = 2
+    if world_size < ep_size:
+        pytest.skip(f"requires at least {ep_size} ranks")
+    device = torch.device("cuda", torch.cuda.current_device())
+    group = torch.distributed.new_group(ranks=list(range(ep_size)))
+    if rank >= ep_size:
+        return
+
+    table_sizes = (11, 13)
+    embedding_dim = 3
+    config = SimpleNamespace(
+        use_cpu_initialization=True,
+        params_dtype=torch.float64,
+        perform_initialization=False,
+        sequence_parallel=False,
+        deterministic_mode=False,
+    )
+    embedding = EPShardedMultiTableEmbedding(
+        config=config,
+        table_sizes=table_sizes,
+        embedding_dim=embedding_dim,
+        init_method=lambda _: None,
+        ep_group=group,
+        tp_group=None,
+        expt_dp_group=None,
+    )
+    retain_tables_on_cpu(embedding)
+    embedding = embedding.to(device)
+    assert isinstance(embedding, CPUShardedEmbedding)
+    assert embedding.table_row_base.device.type == "cuda"
+    assert embedding.table_row_remainder.device.type == "cuda"
+    assert list(embedding.parameters()) == []
+    for table in embedding.tables:
+        assert isinstance(table, CPUEmbeddingTable)
+        assert table.weight.device.type == "cpu"
+        assert table.weight.requires_grad is False
+
+    full_tables = []
+    for table_id, (table, rows) in enumerate(zip(embedding.tables, table_sizes)):
+        full = _full_table(table_id, rows, embedding_dim, device)
+        full_tables.append(full)
+        with torch.no_grad():
+            table.weight.copy_(full[table.row_start : table.row_end].cpu())
+
+    local_tokens = 5
+    owner_for_table0 = (rank + 1) % ep_size
+    table0_start, table0_end = get_contiguous_row_range(table_sizes[0], owner_for_table0, ep_size)
+    table1_start, table1_end = get_contiguous_row_range(table_sizes[1], 0, ep_size)
+    rows0 = torch.full(
+        (local_tokens,), table0_start + (rank % (table0_end - table0_start)), device=device
+    )
+    rows1 = torch.full(
+        (local_tokens,), table1_start + (rank % (table1_end - table1_start)), device=device
+    )
+    hash_ids = torch.stack((rows0, rows1), dim=-1).view(1, local_tokens, 2)
+    with torch.no_grad():
+        output = embedding(hash_ids)
+    expected_output = torch.stack((full_tables[0][rows0], full_tables[1][rows1]), dim=-2).view_as(
+        output
+    )
+    torch.testing.assert_close(output, expected_output, rtol=0, atol=0)

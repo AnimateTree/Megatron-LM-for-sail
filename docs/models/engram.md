@@ -58,6 +58,42 @@ backward all-to-all is skipped; the dense half (projections, norms, short convol
 trains. At EP8 this drops a full-size (51.2 B) table from about 18 bytes to 2 bytes per local
 parameter. It cannot be combined with `--engram-verify-training`, which checks table gradients.
 
+### CPU-offloaded tables
+
+`--engram-cpu-offload` (`--no-engram-cpu-offload` wins over the environment) keeps the
+EP-sharded sparse tables in host memory instead of accelerator memory. When the flag is unset,
+the Bridge-compatible aliases `NGRAM_EMBEDDING_CPU_OFFLOAD` and `PLE_CPU_OFFLOAD` select the
+same mode (`NGRAM_EMBEDDING_CPU_OFFLOAD` takes precedence when it is present in the
+environment). Each rank owns its usual EP row shard as a plain host tensor, not a `Parameter`;
+only the row IDs and the selected rows of each lookup cross the host/device boundary, while
+EP request routing and the all-to-all stay on the accelerator.
+
+The host-resident tables are implicitly frozen, exactly as with `--engram-freeze-embedding`:
+they have no gradient path, no gradient buffer, and no optimizer state. They are therefore
+rejected together with `--engram-verify-training`. The host lookup is also eager, so
+`cuda_graph_impl='full_iteration'` is rejected; Transformer Engine per-layer capture with
+explicit scopes still works because Engram-hosting layers stay eager. Deterministic mode is
+compatible with the offloaded lookup; the host tables remain on the CPU across `Module._apply`
+moves (including dtype casts such as `bfloat16()`), while dense parameters and routing buffers
+follow the model's normal device placement. With `--use-cpu-initialization`, the module is
+constructed on the host and moved by the training loop's `model.cuda()`, which leaves the
+host-resident table shards in host memory.
+
+State dicts and distributed-checkpoint metadata still expose each host shard under its usual
+key and irregular EP `ShardedTensor` layout, matching the device-resident table metadata; host
+tensors therefore use the same torch distributed checkpoint save/load and EP resharding path.
+Weights saved in either mode can load into the other because the keys and shard shapes are
+identical. The tables contribute no optimizer state, so an offloaded checkpoint carries no
+sparse optimizer state; restoring optimizer state into a trainable Engram needs a checkpoint
+from a trainable run or `--no-load-optim`. Offloaded lookups are numerically identical to
+device-resident tables. Host-resident tables are always initialized with the CPU RNG because
+their tensors are created on the host, while dense parameters use the device RNG unless
+`--use-cpu-initialization` is set; the two initialization policies draw different dense weights
+and shift the first Qwen4 4K loss by about `0.008` even when the offload path itself is exact.
+Compare loss against a baseline using the same initialization policy. Because host tables are
+not `Parameter`s, parameter counts and parameter-based memory-history records omit their bytes;
+account for them from host memory or `sharded_state_dict` metadata.
+
 Startup validates the following before model allocation:
 
 - there is one positive global vocabulary budget for every order from 2 through the configured
@@ -289,6 +325,7 @@ checkpoints, and packed THD rows (document boundaries from EOS, from `cu_seqlens
 Context parallelism is supported with and without packed rows. The dense half after the two
 projections runs as fused Triton kernels (`fused_dense.py`, `EngramConfig.dense_impl`, overridable
 with `MEGATRON_ENGRAM_DENSE_IMPL=reference`) where they apply, and falls back to the PyTorch op
-chain under CP or the sequence-parallel halo. CUDA graphs other than Transformer Engine
-per-layer capture with explicit scopes, FSDP, inference serving, offload, DeepEP, communication overlap, request
-deduplication, and FP8 table storage are intentionally deferred and rejected during startup.
+chain under CP or the sequence-parallel halo. CPU-offloaded tables are supported with the
+constraints above. CUDA graphs other than Transformer Engine per-layer capture with explicit
+scopes, FSDP, inference serving, DeepEP, communication overlap, request deduplication, and FP8
+table storage are intentionally deferred and rejected during startup.

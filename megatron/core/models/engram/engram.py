@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import math
 import os
@@ -397,8 +398,15 @@ class Engram(MegatronModule):
             persistent=False,
         )
 
+        cpu_offload = getattr(engram_config, "cpu_offload", False)
+        embed_config = config
+        if cpu_offload:
+            # Initialize only the sparse tables in host memory; the rest of the Engram module
+            # and the surrounding model keep the run's normal device placement.
+            embed_config = copy.copy(config)
+            embed_config.use_cpu_initialization = True
         self.embedding = EPShardedMultiTableEmbedding(
-            config=config,
+            config=embed_config,
             table_sizes=table_sizes,
             embedding_dim=engram_config.head_dim,
             init_method=config.init_method,
@@ -411,6 +419,27 @@ class Engram(MegatronModule):
                 else None
             ),
         )
+        if cpu_offload:
+            from .engram_cpu import retain_tables_on_cpu
+
+            retain_tables_on_cpu(self.embedding)
+            # The copied config only steered construction onto the host; downstream code
+            # (and the checkpoint path) should see the run's real config again.
+            self.embedding.config = config
+            for table in self.embedding.tables:
+                table.config = config
+            if not config.use_cpu_initialization:
+                # embed_config forced the shard container onto the host; its routing buffers
+                # still follow the run's device placement. Host shards are plain tensors and
+                # CPUEmbeddingTable._apply keeps them in host memory.
+                self.embedding.to(device=torch.device("cuda", torch.cuda.current_device()))
+            # Host-resident shards must never leave the host; a class-switch regression would
+            # otherwise copy tens of GB to the accelerator instead of failing fast.
+            if any(table.weight.device.type != "cpu" for table in self.embedding.tables):
+                raise RuntimeError("Host-resident Engram table moved off CPU.")
+            logger.warning(
+                "Engram CPU offload enabled: sparse tables stay in host memory and are frozen."
+            )
         if engram_config.freeze_embedding:
             for table in self.embedding.tables:
                 table.weight.requires_grad_(False)

@@ -1497,6 +1497,12 @@ def validate_args(args, defaults={}):
             assert args.num_experts % args.expert_model_parallel_size == 0, \
                 "Number of experts should be a multiple of expert model parallel_size."
 
+    # Resolve the Engram host-offload switch once so environment aliases participate in the
+    # validation below and downstream config construction sees the same resolved value.
+    from megatron.core.models.engram.config import resolve_cpu_offload
+
+    args.engram_cpu_offload = resolve_cpu_offload(args)
+
     if args.engram_enabled:
         # The pipeline token prefetch reads microbatches from the plain data iterator; the
         # sequence-packing scheduler replaces that iterator with its own packed one.
@@ -1512,9 +1518,10 @@ def validate_args(args, defaults={}):
             "--engram-verify-training reads full gradients from main_grad and is incompatible "
             "with --use-distributed-optimizer, which reduce-scatters the gradient buffer."
         )
-        assert not getattr(args, "engram_freeze_embedding", False), (
+        assert not (getattr(args, "engram_freeze_embedding", False) or args.engram_cpu_offload), (
             "--engram-verify-training checks sparse-table gradients and updates; a frozen "
-            "table (--engram-freeze-embedding) has neither."
+            "table (--engram-freeze-embedding) or a host-resident one (--engram-cpu-offload) "
+            "has neither."
         )
 
     # MoE router check
@@ -3540,6 +3547,15 @@ def _add_engram_args(parser):
         action='store_true',
         help='Keep the n-gram hash-embedding tables fixed (no gradient, no optimizer state); '
         'the dense part of the n-gram memory still trains.',
+    )
+    group.add_argument(
+        '--engram-cpu-offload',
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help='Keep the EP-sharded n-gram tables in host memory and transfer only the rows '
+        'touched by each lookup; implies --engram-freeze-embedding. When the flag is unset, '
+        'NGRAM_EMBEDDING_CPU_OFFLOAD / PLE_CPU_OFFLOAD select it; '
+        '--no-engram-cpu-offload overrides the environment.',
     )
     group.add_argument(
         '--engram-verify-training',

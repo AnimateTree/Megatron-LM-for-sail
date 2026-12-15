@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,23 @@ from .variants import DEEPSEEK_VARIANT_NAME, EngramVariant, resolve_variant
 
 TOKENIZER_MAP_FORMAT = "megatron-engram-token-map"
 TOKENIZER_MAP_VERSION = 1
+
+
+def _env_flag(name: str) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return False
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def resolve_cpu_offload(args: Any) -> bool:
+    """Resolve host-resident table offload from the CLI flag or environment aliases."""
+    flag = getattr(args, "engram_cpu_offload", None)
+    if flag is not None:
+        return bool(flag)
+    if "NGRAM_EMBEDDING_CPU_OFFLOAD" in os.environ:
+        return _env_flag("NGRAM_EMBEDDING_CPU_OFFLOAD")
+    return _env_flag("PLE_CPU_OFFLOAD")
 
 
 def is_prime(value: int) -> bool:
@@ -232,6 +250,15 @@ class EngramConfig:
     """Keep the hash-embedding tables fixed: they still serve lookups, but take no gradient,
     so they get no gradient buffer or optimizer state and the lookup's backward exchange is
     skipped. The dense half (projections, norms, short convolution) still trains."""
+    cpu_offload: bool = False
+    """Keep the EP row shards in host memory instead of accelerator memory.
+
+    Only the row IDs of the current lookup and the selected rows cross the host/device
+    boundary; EP routing and all-to-all stay on the accelerator. The tables are frozen
+    implicitly: the lookup has no gradient path back to host memory. ``from_args`` reads
+    ``--engram-cpu-offload`` (``--no-engram-cpu-offload`` wins over the environment), falling
+    back to ``NGRAM_EMBEDDING_CPU_OFFLOAD``/``PLE_CPU_OFFLOAD`` when the flag is unset.
+    """
     ep_capacity_factor: float = 2.0
     """Bucket size of the fixed-capacity EP lookup used under full-iteration CUDA graphs.
 
@@ -256,6 +283,9 @@ class EngramConfig:
     def __post_init__(self) -> None:
         self.global_vocab_sizes = tuple(self.global_vocab_sizes)
         self.layer_ids = tuple(self.layer_ids)
+        if self.cpu_offload:
+            # Host-resident tables have no gradient path; force the frozen contract.
+            self.freeze_embedding = True
         self.variant_spec = resolve_variant(self.variant)
         self._validate_values()
         if self.variant_spec.uses_tokenizer_artifact:
@@ -287,6 +317,7 @@ class EngramConfig:
         if not isinstance(getattr(args, "engram_vocab_sizes", None), (list, tuple)):
             return None
         variant = resolve_variant(getattr(args, "engram_variant", DEEPSEEK_VARIANT_NAME))
+        cpu_offload = resolve_cpu_offload(args)
         config = cls(
             global_vocab_sizes=tuple(args.engram_vocab_sizes),
             layer_ids=tuple(args.engram_layer_ids or ()),
@@ -302,6 +333,7 @@ class EngramConfig:
             embedding_lr_multiplier=args.engram_embedding_lr_multiplier,
             embedding_weight_decay=args.engram_embedding_weight_decay,
             freeze_embedding=getattr(args, "engram_freeze_embedding", False),
+            cpu_offload=cpu_offload,
             ep_capacity_factor=getattr(args, "engram_ep_capacity_factor", 2.0),
         )
         packed_sequences = _validate_packed_sequence_args(args)
@@ -633,6 +665,16 @@ class EngramConfig:
         # fails the run (engram_ep_capacity_factor too small); at EP 1 the lookup is local and
         # cannot overflow. Deterministic mode keeps the sorted, segmented table backward,
         # whose sizes are data-dependent.
+        if self.cpu_offload:
+            # The lookup itself must stay eager: it runs in host memory, so it cannot be
+            # inside a captured graph. Per-layer TE capture already leaves Engram-hosting
+            # layers (or, with cuda_graph_capture_engram_host, the lookup) eager; only the
+            # whole-iteration capture would put it inside the graph.
+            if transformer_config.cuda_graph_impl == "full_iteration":
+                raise ValueError(
+                    "Engram CPU offload does not support cuda_graph_impl='full_iteration': "
+                    "the host lookup runs outside the capture and cannot be replayed."
+                )
         if transformer_config.cuda_graph_impl == "full_iteration":
             if getattr(transformer_config, "deterministic_mode", False):
                 raise ValueError(
