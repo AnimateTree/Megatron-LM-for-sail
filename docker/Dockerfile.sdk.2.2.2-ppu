@@ -19,6 +19,24 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m pip uninstall --yes megatron-core cloud-tpu-client protobuf
 
+# DeepEP 2.3 dynamically links sailSHMEM instead of bundling it statically.
+ARG NVSHMEM_URL=https://pkg.flytiger-eco.com/artifactory/generic-local/NVSHMEM/v2.3.0/nvshmem-3.7.2-v13_ubuntu2404-v2.3.0.tar.gz
+ARG NVSHMEM_SHA256=3f0dafbeef425c0c11ef0ceb339f4186b0a7d74e3a56e26a8e50835ebb7c5220
+RUN wget -q -O /tmp/sailshmem.tar.gz "${NVSHMEM_URL}" \
+    && echo "${NVSHMEM_SHA256}  /tmp/sailshmem.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/sailshmem.tar.gz -C /opt \
+    && rm -f /tmp/sailshmem.tar.gz \
+    && printf 'source /opt/sailSHMEM/envsetup.sh\n' > /etc/profile.d/sailshmem.sh \
+    && chmod 0644 /etc/profile.d/sailshmem.sh
+
+ENV SAILSHMEM_HOME=/opt/sailSHMEM \
+    SAILSHMEM_DIR=/opt/sailSHMEM \
+    NVSHMEM_HOME=/opt/sailSHMEM/nvshmem_wrapper \
+    NVSHMEM_DIR=/opt/sailSHMEM/nvshmem_wrapper
+
+ENV LD_LIBRARY_PATH=/opt/sailSHMEM/nvshmem_wrapper/lib:/opt/sailSHMEM/lib:${LD_LIBRARY_PATH} \
+    LIBRARY_PATH=/opt/sailSHMEM/nvshmem_wrapper/lib:${LIBRARY_PATH}
+
 RUN --mount=type=bind,source=pyproject.toml,target=/run/pyproject.toml <<'PPU_DEPENDENCIES'
 build_dir=$(mktemp -d)
 trap 'rm -rf "$build_dir"' EXIT
@@ -63,7 +81,8 @@ if md.version('torch').split('+')[0] != '2.13.0':
     raise RuntimeError('This image requires PyTorch 2.13.0')
 
 # TE 2.21 uses its native ppu2.2.1 build. The other native packages keep the
-# SDK 2.2.0 wheels used by the SDK 2.2.1 image.
+# SDK 2.2.0 wheels used by the SDK 2.2.1 image. The SDK 2.2.2 base image omits
+# DeepEP and torchvision; DeepEP 2.3 requires the sailSHMEM package installed above.
 native = [
     'transformer-engine==2.21.0+v0.1.0.ppu2.2.1',
     'nvidia-cudnn-frontend==1.29.1',
@@ -76,9 +95,11 @@ native = [
     'emerging-optimizers==0.3.0',
     'apex==24.4.1+v0.1.0.ppu2.2.0',
     'nvidia-resiliency-ext==0.6.0',
+    'deep-ep==2.3.0+v0.1.0.ppu2.2.1',
+    'torchvision==0.28.0+v0.1.0.ppu2.2.0',
 ]
 base = []
-for name in ('torch', 'triton', 'torchvision', 'scipy', 'scikit-learn'):
+for name in ('torch', 'triton', 'scipy', 'scikit-learn'):
     try:
         base.append(f'{name}=={md.version(name)}')
     except md.PackageNotFoundError:
@@ -120,7 +141,7 @@ python3 -m pip install --no-build-isolation --no-deps -e /opt/megatron-lm
 python3 -m pip check
 cd /opt/megatron-lm
 python3 -I -c 'import torch; from megatron.core.datasets.utils import compile_helpers; compile_helpers(); from megatron.core.datasets import helpers_cpp'
-python3 -c 'import gpt_builders, hybrid_builders, mamba_builders, model_provider'
+python3 -c 'import gpt_builders, hybrid_builders, mamba_builders, model_provider, torchvision, deep_ep'
 python3 -c 'import megatron.rl, megatron.rank_log_setup, pretrain_gpt, train_rl'
 PPU_RUNTIME
 WORKDIR /opt/megatron-lm
