@@ -4,6 +4,7 @@
 
 import torch
 
+from megatron.core.ops.moe.backends import select_mask_indices
 from megatron.core.transformer.moe.megakernel.backend import MegakernelBackend
 
 
@@ -24,6 +25,7 @@ class TEPPUMegaMoE(MegakernelBackend):
         self.num_local_experts = num_local_experts
         # The enclosing MoELayer registers these parameters and owns their checkpoint keys.
         self._expert_modules = (routed_experts,)
+        self._mask_indices = select_mask_indices(self.num_experts, self.topk)
 
     def forward(self, hidden_states, probs, routing_map):
         """Compact the router's selected expert IDs, retaining valid zero-weight routes."""
@@ -32,9 +34,7 @@ class TEPPUMegaMoE(MegakernelBackend):
             raise ValueError("te_ppu_rtc requires a boolean [tokens, num_experts] routing map")
         if probs.shape != routing_map.shape:
             raise ValueError("router probabilities must have the same shape as the routing map")
-        expert_ids = torch.arange(self.num_experts, device=x.device)
-        routed_ids = torch.where(routing_map, expert_ids, self.num_experts)
-        ids = routed_ids.topk(self.topk, largest=False).values
+        ids = self._mask_indices(routing_map)
         missing = ids == self.num_experts
         weights = probs.gather(1, ids.masked_fill(missing, 0)).masked_fill(missing, 0).float()
         ids = ids.masked_fill(missing, -1).int()

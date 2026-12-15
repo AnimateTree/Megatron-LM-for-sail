@@ -477,6 +477,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         exempt_reason="Composes TE linears and the registered activation fusions; no kernel of its own.",
     ),
     KernelEntry(
+        name="moe_mask_indices",
+        sources=("megatron/core/ops/moe/mask_indices_kernels.py",),
+        tests=("tests/unit_tests/transformer/moe/test_te_ppu_megamoe.py",),
+        kind="triton",
+        notes="Compare ordered expert indices and gradients for the PPU MegaMoE adapter.",
+    ),
+    KernelEntry(
         name="moe_paged_stash",
         sources=("megatron/core/transformer/moe/ops/paged_stash.py",),
         tests=("tests/unit_tests/transformer/moe/test_paged_stashing.py",),

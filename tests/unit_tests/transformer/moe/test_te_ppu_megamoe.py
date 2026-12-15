@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Run MoELayer's BF16 PPU training interface without device kernels."""
+"""Run MoELayer's BF16 PPU training interface with a stubbed expert projection."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -9,6 +9,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from megatron.core.ops.moe import backends
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.moe import moe_utils
 from megatron.core.transformer.moe.megakernel.te_ppu import TEPPUMegaMoE
@@ -106,3 +107,76 @@ def test_route_weights_follow_selected_ids(monkeypatch):
     backend = TEPPUMegaMoE(config, None, experts, 3)
     backend(x, probs, mask).sum().backward()
     torch.testing.assert_close(probs.grad, mask.float() * 4)
+
+
+@pytest.mark.parametrize("experts,topk", [(128, 8), (256, 4), (256, 8)])
+def test_mask_indices_without_kernel(monkeypatch, experts, topk):
+    """Non-target shapes and missing Triton must never import the optional kernel."""
+    monkeypatch.setattr(backends, "is_available", lambda _: (experts, topk) != (256, 8))
+    monkeypatch.setattr(backends, "require", Mock(side_effect=AssertionError("unexpected import")))
+    compact = backends.select_mask_indices(experts, topk)
+    mask = torch.zeros(3, experts, dtype=torch.bool)
+    mask[0, [1, experts - 1]] = True
+    mask[2] = True
+    expected = torch.full((3, topk), experts, dtype=torch.int64)
+    expected[0, :2] = torch.tensor([1, experts - 1])
+    expected[2] = torch.arange(topk)
+    assert torch.equal(compact(mask), expected)
+    assert compact(mask[:0]).shape == (0, topk)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an accelerator")
+@pytest.mark.parametrize("layout", ["contiguous", "strided"])
+def test_ppu_mask_indices(monkeypatch, layout):
+    """Keep selected zero weights and pad missing slots without leaking gradients."""
+    pytest.importorskip("triton")
+    te = pytest.importorskip("transformer_engine.pytorch.mega_moe")
+    from megatron.core.ops.moe import mask_indices_kernels
+
+    config = SimpleNamespace(
+        hidden_size=4, moe_ffn_hidden_size=2, moe_router_topk=8, num_moe_experts=256
+    )
+    experts = _expert_parameters(32, config)
+    x = torch.ones(5, 4, device="cuda", dtype=torch.bfloat16)
+    probs = torch.arange(256, device="cuda", dtype=torch.float32).repeat(5, 1).requires_grad_()
+    mask = torch.zeros_like(probs, dtype=torch.bool)
+    mask[1, 255] = True
+    mask[2, [2, 27, 30, 33, 64, 111, 127, 254]] = True
+    mask[3, :] = True
+    mask[4, [0, 32, 127]] = True
+    if layout == "strided":
+        mask = mask.t().contiguous().t()
+        assert not mask.is_contiguous()
+    expected = torch.where(mask, torch.arange(256, device=x.device), 256)
+    selected = expected.topk(8, largest=False).values
+    padded = selected.masked_fill(selected == 256, -1).int()
+    expected_grad = mask & (mask.int().cumsum(dim=1) <= 8)
+    expected_weights = probs.detach().gather(1, selected.clamp_max(255)).masked_fill(padded < 0, 0)
+
+    def inspect_call(x, ids, weights, fc1, fc2, *, ep_group):
+        assert torch.equal(ids, padded)
+        assert torch.equal(weights, expected_weights)
+        return x * weights.sum(dim=1, keepdim=True).bfloat16()
+
+    fallback = Mock(wraps=mask_indices_kernels.torch_mask_indices)
+    monkeypatch.setattr(mask_indices_kernels, "torch_mask_indices", fallback)
+    monkeypatch.setattr(te, "bf16_mega_moe", inspect_call)
+    backend = TEPPUMegaMoE(config, None, experts, 32)
+    assert backend._mask_indices is mask_indices_kernels.mask_indices
+    backend(x, probs, mask).sum().backward()
+    assert fallback.call_count == int(layout == "strided")
+    assert torch.equal(probs.grad, expected_grad.float() * 4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an accelerator")
+def test_ppu_mask_indices_input_contract():
+    """Reject unsupported storage before launching a fixed-width scan."""
+    pytest.importorskip("triton")
+    from megatron.core.ops.moe.mask_indices_kernels import mask_indices
+
+    valid = torch.zeros((4, 256), dtype=torch.bool, device="cuda")
+    assert mask_indices(valid[:0]).shape == (0, 8)
+    assert torch.equal(mask_indices(valid.cpu()), torch.full((4, 8), 256))
+    for invalid in (valid.float(), valid[0], valid[:, :255], valid.t()):
+        with pytest.raises(ValueError):
+            mask_indices(invalid)
