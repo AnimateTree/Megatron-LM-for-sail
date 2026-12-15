@@ -116,6 +116,11 @@ causal mask in backward. The 4096-token, 16-query-head, 2-key-head case
 uses a split key and value reduction with four-token blocks. Packed
 sequences retain their per-document bounds.
 
+For the layout indexer loss, the Triton backend can gather contiguous
+block keys and accumulate repeated indices in FP32. Rounding may differ
+from BF16 scatter accumulation. Deterministic mode disables this atomic
+reduction.
+
 ## Indexer training (sparse KL)
 
 `qsa_indexer_loss_coeff > 0` enables block-granularity sparse KL distillation

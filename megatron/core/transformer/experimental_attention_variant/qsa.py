@@ -137,6 +137,19 @@ class QSAIndexerSubmodules:
     k_layernorm: Union[ModuleSpec, type] = None
 
 
+def _selected_student_scores(q: Tensor, keys: Tensor, blocks: Tensor) -> Tensor:
+    """Compute scores with a row-major key gradient for the gather backward."""
+    from megatron.core.ops.attention.qsa.kernels.scatter import gather_blocks
+
+    b, c, h, d = q.shape
+    k = blocks.size(-1)
+    selected = gather_blocks(keys, blocks)
+    # Put keys on the left so dKeys is [b*c, k, d], not a transposed view
+    # requiring a full materialization when the gather flattens the rows.
+    dots = torch.bmm(selected.reshape(b * c, k, d), q.reshape(b * c, h, d).transpose(1, 2))
+    return dots.float().relu().sum(dim=-1).view(b, c, k) / math.sqrt(d)
+
+
 class QSAIndexer(MegatronModule):
     """Block-granular token selector for QSA.
 
@@ -1562,6 +1575,15 @@ class QSASelfAttention(SelfAttention):
         bk_bt = selection.block_keys.permute(1, 0, 2)  # [b, n_blocks_total, d_idx]
         d_idx = bk_bt.shape[-1]
         q_idx_all = selection.q.permute(1, 0, 2, 3)  # [b, s, nh, d_idx]
+        # Keep the original reduction for deterministic runs and unvalidated dtypes
+        # or head counts. Only fast gather benefits from a contiguous dKeys.
+        row_major = (
+            impl == "layout"
+            and select_sparse_backend(self.config) == "triton"
+            and q_idx_all.dtype == torch.bfloat16
+            and q_idx_all.size(2) == 4
+            and not torch.are_deterministic_algorithms_enabled()
+        )
         for c0 in range(0, s, chunk):
             c1 = min(c0 + chunk, s)
             order_c = order[:, c0:c1]
@@ -1573,15 +1595,18 @@ class QSASelfAttention(SelfAttention):
             if selection.block_offsets is not None:
                 blk = blk + selection.block_offsets[c0:c1].view(1, c, 1)
             q_idx = q_idx_all[:, c0:c1]  # [b, c, nh, d_idx]
-            bk_sel = torch.gather(
-                bk_bt, 1, blk.reshape(b, c * k)[..., None].expand(-1, -1, d_idx)
-            ).view(b, c, k, d_idx)
-            # Same policy as the teacher: bf16 operands, fp32 accumulation inside the
-            # matmul, promoted before the relu/head-sum so the reduction and the
-            # log-softmax below are unchanged. This one carries the indexer gradient,
-            # so the promotion happens before any nonlinearity.
-            student = torch.einsum("bchd,bckd->bchk", q_idx, bk_sel).float()
-            student = torch.relu(student).sum(dim=2) / math.sqrt(d_idx)  # [b, c, k]
+            if row_major:
+                student = _selected_student_scores(q_idx, bk_bt, blk)
+            else:
+                bk_sel = torch.gather(
+                    bk_bt, 1, blk.reshape(b, c * k)[..., None].expand(-1, -1, d_idx)
+                ).view(b, c, k, d_idx)
+                # Same policy as the teacher: bf16 operands, fp32 accumulation inside the
+                # matmul, promoted before the relu/head-sum so the reduction and the
+                # log-softmax below are unchanged. This one carries the indexer gradient,
+                # so the promotion happens before any nonlinearity.
+                student = torch.einsum("bchd,bckd->bchk", q_idx, bk_sel).float()
+                student = torch.relu(student).sum(dim=2) / math.sqrt(d_idx)  # [b, c, k]
             log_probs = masked_log_softmax(student, picked_c)
 
             target = targets[:, c0:c1]

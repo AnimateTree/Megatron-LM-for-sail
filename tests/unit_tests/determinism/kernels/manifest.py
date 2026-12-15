@@ -1231,6 +1231,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Sparse additive bias and selected tile boundaries.",
     ),
     KernelEntry(
+        name="qsa_grouped_scatter",
+        sources=("megatron/core/ops/attention/qsa/kernels/scatter.py",),
+        tests=(K + "test_qsa_scatter_replay.py",),
+        kind="triton",
+        notes="Replay deterministic index addition. The unordered phase kernel uses FP32 atomics.",
+    ),
+    KernelEntry(
         name="qsa_tile_index",
         sources=("megatron/core/ops/attention/qsa/kernels/block_sparse_attention.py",),
         tests=(K + "test_qsa_tile_index_replay.py",),
