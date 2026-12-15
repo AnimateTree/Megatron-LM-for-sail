@@ -6,10 +6,13 @@ import os
 
 
 def select_sparse_backend(config):
-    """Normalize legacy aliases before capability checks and dispatch."""
+    """Validate the environment override before capability checks and dispatch."""
     backend = os.environ.get("MCORE_QSA_SPARSE_BACKEND", "")
-    if backend in ("miles", "miles_triton"):
-        backend = "triton"
+    if backend not in ("", "triton", "ppu_fa3", "fa3"):
+        raise ValueError(
+            f"Invalid MCORE_QSA_SPARSE_BACKEND={backend!r}. "
+            "Use triton, ppu_fa3 or fa3, or unset the variable."
+        )
     if backend == "triton" and config is not None:
         if not config.qsa_use_sparse_attention or config.qsa_attn_backend is not None:
             return ""
