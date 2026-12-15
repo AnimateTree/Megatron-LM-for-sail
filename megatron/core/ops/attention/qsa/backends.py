@@ -9,5 +9,8 @@ def select_sparse_backend(config):
     """Normalize legacy aliases before capability checks and dispatch."""
     backend = os.environ.get("MCORE_QSA_SPARSE_BACKEND", "")
     if backend in ("miles", "miles_triton"):
-        return "triton"
+        backend = "triton"
+    if backend == "triton" and config is not None:
+        if not config.qsa_use_sparse_attention or config.qsa_attn_backend is not None:
+            return ""
     return backend

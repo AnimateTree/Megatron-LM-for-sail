@@ -1419,8 +1419,9 @@ class QSASelfAttention(SelfAttention):
             )
         elif sparse_backend == "triton":
             from megatron.core.ops.attention.qsa.kernels.adapter import triton_qsa_sparse_attention
+            from megatron.core.ops.attention.qsa.kernels.forward import try_bias_attention
 
-            core_out = triton_qsa_sparse_attention(
+            args = (
                 q_bt,
                 k_bt,
                 v_bt,
@@ -1429,7 +1430,10 @@ class QSASelfAttention(SelfAttention):
                 block_counts,
                 self.hidden_size_per_attention_head**-0.5,
                 self.indexer.compress_ratio,
-            )  # [b, s, np, d_v]
+            )
+            core_out = try_bias_attention(*args)
+            if core_out is None:
+                core_out = triton_qsa_sparse_attention(*args)
         elif self.config.qsa_attn_backend == "cudnn":
             from megatron.core.transformer.experimental_attention_variant.ops.cudnn_qsa_attn import (
                 cudnn_qsa_sparse_attention,

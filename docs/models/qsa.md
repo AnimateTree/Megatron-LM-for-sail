@@ -105,6 +105,12 @@ into tiles and filters individual keys using the bitmap and causal bounds.
 For a packed block, both inclusive token endpoints are converted to key
 tile IDs before clipping to the tile grid.
 
+For a single BF16 sequence with 256-channel heads and complete tiles,
+the Triton backend can precompute a shared additive mask and transpose K.
+Explicit attention backends take precedence. Unsupported inputs use the
+bitmap kernel within its existing limits. The fast path limits its mask
+buffer to 1 GiB.
+
 ## Indexer training (sparse KL)
 
 `qsa_indexer_loss_coeff > 0` enables block-granularity sparse KL distillation

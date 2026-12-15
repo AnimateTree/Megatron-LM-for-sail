@@ -1221,6 +1221,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "implementation (impl='cudnn') is not replayed.",
     ),
     KernelEntry(
+        name="qsa_bias_attention",
+        sources=("megatron/core/ops/attention/qsa/kernels/forward.py",),
+        tests=(K + "test_qsa_bias_replay.py",),
+        kind="triton",
+        notes="Sparse additive bias and selected tile boundaries.",
+    ),
+    KernelEntry(
         name="qsa_tile_index",
         sources=("megatron/core/ops/attention/qsa/kernels/block_sparse_attention.py",),
         tests=(K + "test_qsa_tile_index_replay.py",),
