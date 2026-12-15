@@ -55,6 +55,7 @@ _CONV_BACKWARD_MAX_KERNEL_WIDTH = 4
 def _conv_autotune_configs():
     return [
         triton.Config({"BLOCK_S": 16}, num_warps=2, num_stages=2),
+        triton.Config({"BLOCK_S": 16}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_S": 32}, num_warps=2, num_stages=2),
         triton.Config({"BLOCK_S": 32}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_S": 32}, num_warps=4, num_stages=3),
