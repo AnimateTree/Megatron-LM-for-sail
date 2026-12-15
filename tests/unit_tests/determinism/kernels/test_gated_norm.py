@@ -65,9 +65,9 @@ def test_output_norm_replays(zero_centered, strided_gate, batch, length, heads, 
     assert len(outputs) == 1 and len(grads) == 3
 
 
-def test_sigmoid_output_gate_is_refused_by_the_fusion_and_replays_unfused():
-    """The fused kernel implements a SiLU gate only. With gdn_output_gate_activation='sigmoid'
-    the fused entry raises, and the unfused RMSNorm + sigmoid gate replays bit for bit."""
+@pytest.mark.parametrize("fusion", [False, True])
+def test_sigmoid_output_gate_replays(fusion):
+    """Replay both dispatches and check the activation used by the module."""
     te = pytest.importorskip("transformer_engine.pytorch")
     seeded()
     batch, length, heads, dim = 2, 37, 8, 64
@@ -97,13 +97,21 @@ def test_sigmoid_output_gate_is_refused_by_the_fusion_and_replays_unfused():
     ).requires_grad_()
     gate = torch.randn_like(x).requires_grad_()
 
-    with pytest.raises(ValueError, match="SiLU output gate"):
-        GatedNorm(fusion=True)(x, gate)
-    outputs, grads = assert_module_replays_bit_exact(
-        GatedNorm(fusion=False),
-        (x, gate),
-        replays=3,
-        contention=True,
-        what="GDN output RMSNorm with a sigmoid gate",
-    )
+    module = GatedNorm(fusion)
+    with torch.no_grad():
+        expected = (norm(x) * torch.sigmoid(gate.float())).to(x.dtype)
+        torch.testing.assert_close(module(x, gate), expected, atol=0.03, rtol=0.03)
+    with patch.object(
+        fused_gated_norm, "fused_gated_norm", wraps=fused_gated_norm.fused_gated_norm
+    ) as fused:
+        outputs, grads = assert_module_replays_bit_exact(
+            module,
+            (x, gate),
+            replays=3,
+            contention=True,
+            what="GDN output RMSNorm with a sigmoid gate",
+        )
+        assert fused.call_count == (3 if fusion else 0)
+        for call in fused.call_args_list:
+            assert call.kwargs["gate_activation"] == "sigmoid"
     assert len(outputs) == 1 and len(grads) == 3

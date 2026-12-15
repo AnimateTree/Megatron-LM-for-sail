@@ -666,8 +666,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         sources=("megatron/core/fusions/fused_gated_norm.py",),
         tests=(K + "test_gated_norm.py",),
         kind="triton",
-        notes="GatedDeltaNet._apply_gated_norm dispatches fused RMSNorm/SiLU forward/backward "
-        "with fixed launch configurations and ordered weight-gradient reduction; first-order replay.",
+        notes="GatedDeltaNet._apply_gated_norm fuses RMSNorm with SiLU or sigmoid gating "
+        "using fixed launch configurations and an ordered weight-gradient reduction.",
     ),
     KernelEntry(
         name="ssm_triton_cache_manager",

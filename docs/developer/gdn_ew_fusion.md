@@ -5,7 +5,7 @@ GDN-family layers have two independent, opt-in `TransformerConfig` options:
 | Option | Fused operations | Default |
 | --- | --- | --- |
 | `gdn_pre_gated_delta_rule_fusion` | Causal convolution, SiLU, layout transforms, Q/K L2 normalization, head expansion, beta and decay preparation | `False` |
-| `gdn_gated_output_norm_fusion` | Output RMSNorm and SiLU (GDN) or sigmoid (KDA) gating after the gated delta rule | `False` |
+| `gdn_gated_output_norm_fusion` | Output RMSNorm and gating after the gated delta rule. GDN supports SiLU and sigmoid. KDA uses sigmoid. | `False` |
 
 Both options support the `gdn` attention variant, including the deprecated
 `gated_delta_net` alias, and the `kda` variant. They can be enabled independently or
@@ -29,6 +29,17 @@ config = TransformerConfig(
 )
 ```
 
+For GDN, leave `gdn_output_gate_activation` unset to keep the configured SiLU
+or Swish activation. Set it to `"sigmoid"` only when the model already uses a
+sigmoid output gate. This choice changes the model's gate formula independently
+of fusion and leaves the convolution unchanged. To compare fused and unfused
+execution, keep the gate activation fixed and toggle only
+`gdn_gated_output_norm_fusion`.
+
+A hybrid stack can also enable either fusion when its layer pattern contains
+a GDN layer (`G`). The model builder records this in
+`has_gated_delta_net_layers`. The fusion applies only to the GDN layers.
+
 For KDA, set `experimental_attention_variant="kda"`; both fusion options apply, and
 `gdn_pre_gated_delta_rule_fusion=True` requires `kda_two_stage_gates=False`.
 KDA uses sigmoid gating regardless of the convolution activation. Its fused
@@ -47,7 +58,7 @@ existing unfused path.
 The supported configuration requires:
 
 - `deterministic_mode=False`;
-- an `RMSNorm` output normalization module; GDN also requires SiLU/Swish activation;
+- an `RMSNorm` output normalization module and SiLU/Swish activation for GDN's convolution.
 - nonempty CUDA BF16 or FP16 recurrence output;
 - matching output and gate shapes `[batch, sequence_length, local_heads, head_dim]`
   with a power-of-two head dimension;

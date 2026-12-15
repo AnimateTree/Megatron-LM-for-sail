@@ -228,9 +228,18 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         if self.config.gdn_gated_output_norm_fusion:
             from megatron.core.fusions.fused_gated_norm import fused_gated_norm, validate_gated_norm
 
-            validate_gated_norm(self, x, gate)
+            # A missing override inherits the validated SiLU/Swish convolution activation.
+            gate_activation = getattr(self.config, "gdn_output_gate_activation", None)
+            if gate_activation is None:
+                gate_activation = "silu"
+            validate_gated_norm(self, x, gate, gate_activation=gate_activation)
             return fused_gated_norm(
-                x, gate, self.out_norm.weight, self.out_norm.eps, self.out_norm.zero_centered_gamma
+                x,
+                gate,
+                self.out_norm.weight,
+                self.out_norm.eps,
+                self.out_norm.zero_centered_gamma,
+                gate_activation=gate_activation,
             )
         return self._apply_gated_norm_unfused(x, gate)
 

@@ -61,16 +61,27 @@ def test_post_fusion_is_independent_of_pre_fusion(variant, pre_fusion):
     assert config.gdn_pre_gated_delta_rule_fusion == pre_fusion
 
 
-@pytest.mark.parametrize("gate_activation", [None, "silu"])
-def test_post_fusion_accepts_silu_output_gate(gate_activation):
+@pytest.mark.parametrize("gate_activation", [None, "silu", "sigmoid"])
+def test_post_fusion_accepts_supported_output_gate(gate_activation):
     config = _config(gdn_gated_output_norm_fusion=True, gdn_output_gate_activation=gate_activation)
     assert config.gdn_gated_output_norm_fusion
 
 
-def test_post_fusion_rejects_sigmoid_output_gate():
-    """The fused kernel applies a SiLU gate, so a sigmoid output gate must not reach it."""
+def test_post_fusion_rejects_unsupported_gate():
     with pytest.raises(ValueError, match="gdn_output_gate_activation"):
-        _config(gdn_gated_output_norm_fusion=True, gdn_output_gate_activation="sigmoid")
+        _config(gdn_gated_output_norm_fusion=True, gdn_output_gate_activation="gelu")
+
+
+def test_post_fusion_supports_hybrid_gdn_sigmoid():
+    """A hybrid model can select GDN layers independently of the attention variant."""
+    config = _config(
+        experimental_attention_variant=None,
+        linear_attention_freq=None,
+        has_gated_delta_net_layers=True,
+        gdn_gated_output_norm_fusion=True,
+        gdn_output_gate_activation="sigmoid",
+    )
+    assert config.gdn_output_gate_activation == "sigmoid"
 
 
 @pytest.mark.parametrize("variant", [None, "gdn2"])
@@ -168,8 +179,9 @@ def _assert_close(actual, expected, grads, reference_grads):
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("recompute", [False, True])
 @pytest.mark.parametrize("pre_fusion", [False, True])
-def test_post_fusion_module_parity(model_parallel, packed, recompute, pre_fusion):
-    model = _model(pre_fusion, recompute)
+@pytest.mark.parametrize("gate_activation", [None, "sigmoid"])
+def test_post_fusion_module_parity(model_parallel, packed, recompute, pre_fusion, gate_activation):
+    model = _model(pre_fusion, recompute, gdn_output_gate_activation=gate_activation)
     hidden, dy, metadata = _inputs(packed)
     expected, reference_grads = _run(model, hidden, dy, metadata)
     model.config.gdn_gated_output_norm_fusion = True
@@ -182,6 +194,8 @@ def test_post_fusion_module_parity(model_parallel, packed, recompute, pre_fusion
         actual, grads = _run(model, hidden, dy, metadata)
         assert norm.call_count == (2 if recompute else 1)
         assert check.call_count == norm.call_count
+        for call in norm.call_args_list:
+            assert call.kwargs["gate_activation"] == (gate_activation or "silu")
     assert model.supports_two_stage_attention() == (not recompute)
     _assert_close(actual, expected, grads, reference_grads)
 

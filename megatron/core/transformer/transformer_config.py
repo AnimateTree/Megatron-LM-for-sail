@@ -668,7 +668,7 @@ class TransformerConfig(ModelParallelConfig):
     """Whether to use the streamed Triton fusion for GatedDeltaNet pre-GDR preprocessing."""
 
     gdn_gated_output_norm_fusion: bool = False
-    """Fuse GatedDeltaNet output RMSNorm and SiLU gating. Unsupported configurations and
+    """Fuse GatedDeltaNet output RMSNorm and SiLU or sigmoid gating. Unsupported settings and
     layouts raise on every forward; see docs/developer/gdn_ew_fusion.md for requirements."""
 
     gdn_conv_pad_alignment: Optional[int] = None
@@ -2010,7 +2010,6 @@ class TransformerConfig(ModelParallelConfig):
 
     attn_res_norm_fusion: bool = False
 
-
     head_wise_attn_gate: bool = False
 
     gated_attention_proj_granularity: Literal['elementwise', 'headwise'] = "elementwise"
@@ -2594,33 +2593,23 @@ class TransformerConfig(ModelParallelConfig):
                         f"got {self.cp_comm_type!r}."
                     )
 
-        if self.gdn_pre_gated_delta_rule_fusion and not (
-            self.experimental_attention_variant == "gdn" or self.has_gated_delta_net_layers
-        ):
-            # The fusion is a property of the GatedDeltaNet module, which reads
-            # gdn_pre_gated_delta_rule_fusion directly and never looks at
-            # experimental_attention_variant. What it needs is that GDN layers exist at all,
-            # so gate on that: either a pure-GDN model (variant 'gdn') or a hybrid stack whose
-            # layer pattern contains 'G' (has_gated_delta_net_layers).
-            raise ValueError(
-                "gdn_pre_gated_delta_rule_fusion requires a model with GatedDeltaNet layers: "
-                "experimental_attention_variant='gdn' "
-                "or deprecated alias experimental_attention_variant='gated_delta_net', "
-                "or a hybrid layer pattern containing 'G'."
-            )
-
-        if self.gdn_gated_output_norm_fusion and self.experimental_attention_variant != "gdn":
-            raise ValueError(
-                "gdn_gated_output_norm_fusion is only supported with "
-                "experimental_attention_variant='gdn' "
-                "or deprecated alias experimental_attention_variant='gated_delta_net'."
-            )
+        # Hybrid stacks can select another attention variant and still contain GDN layers.
+        if not (self.experimental_attention_variant == "gdn" or self.has_gated_delta_net_layers):
+            for option in ("gdn_pre_gated_delta_rule_fusion", "gdn_gated_output_norm_fusion"):
+                if getattr(self, option):
+                    raise ValueError(
+                        f"{option} requires a model with GatedDeltaNet layers: "
+                        "experimental_attention_variant='gdn' "
+                        "or deprecated alias experimental_attention_variant='gated_delta_net', "
+                        "or a hybrid layer pattern containing 'G'."
+                    )
         if self.gdn_gated_output_norm_fusion and self.gdn_output_gate_activation not in (
             None,
             "silu",
+            "sigmoid",
         ):
             raise ValueError(
-                "gdn_gated_output_norm_fusion fuses a SiLU output gate; it does not support "
+                "gdn_gated_output_norm_fusion requires SiLU or sigmoid gating. Got "
                 f"gdn_output_gate_activation={self.gdn_output_gate_activation!r}."
             )
 
