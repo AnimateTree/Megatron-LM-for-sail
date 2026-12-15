@@ -192,6 +192,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "dispatch (FA2 prefill/decode) is replayed there with a config-driven softmax_scale.",
     ),
     KernelEntry(
+        name="tiled_cross_entropy",
+        sources=("megatron/core/ops/loss/tiled_cross_entropy.py",),
+        tests=(K + "test_fused_activations.py",),
+        kind="triton",
+        notes="TP1 BF16 logits with a partial vocabulary tile, including softmax recomputation.",
+    ),
+    KernelEntry(
         name="fused_vocab_parallel_cross_entropy",
         sources=("megatron/core/ops/loss/fused_cross_entropy.py",),
         tests=(K + "test_fused_activations.py",),

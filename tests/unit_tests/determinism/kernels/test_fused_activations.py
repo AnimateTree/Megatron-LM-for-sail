@@ -109,6 +109,22 @@ GATED_CASES = {
 }
 
 
+@pytest.mark.parametrize("vocab", [257, 248320])
+def test_tiled_cross_entropy_replays(vocab):
+    """Exercise the single-tile and multi-tile reductions."""
+    from megatron.core.ops.loss.tiled_cross_entropy import TiledCrossEntropy
+
+    seeded()
+    logits = _act((17, 1, vocab))
+    target = torch.randint(vocab, (17, 1), device="cuda")
+    assert_replays_bit_exact(
+        TiledCrossEntropy.apply,
+        (logits, target),
+        grad_outputs={"out": _act((17, 1), dtype=torch.float32, grad=False)},
+        what="tiled cross entropy",
+    )
+
+
 @pytest.mark.parametrize("case", sorted(GATED_CASES))
 def test_mlp_activation_fusions_replay_bit_exactly(case):
     seeded()

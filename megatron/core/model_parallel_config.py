@@ -421,9 +421,11 @@ class ModelParallelConfig:
        Defaults to False.
     """
 
-    cross_entropy_fusion_impl: Literal['native', 'te'] = 'native'
+    cross_entropy_fusion_impl: Literal['native', 'te', 'tiled'] = 'native'
     """If 'native', MCore based CE loss fusion is used, if 'te', Parallel CE loss
-       from Transformer Engine library is used. Defaults to 'native'.
+       from Transformer Engine library is used. 'tiled' uses Triton for contiguous
+       BF16 logits with an unsharded vocabulary and falls back to native
+       for other inputs. Defaults to 'native'.
     """
 
     tp_comm_overlap_disable_qkv: bool = False

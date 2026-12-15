@@ -388,3 +388,22 @@ def test_warmup_skips_without_model_config(tp_group, monkeypatch, caplog):
         kernel_warmup.warmup_training_kernels(None, tp_group, seq_length=8, micro_batch_size=2)
     if torch.distributed.get_rank() == 0:  # log_single_rank logs on rank 0 only
         assert "Skipping training-kernel warmup" in caplog.text
+
+
+def test_tiled_cross_entropy_warmup(tp_group, monkeypatch):
+    """Warm up the selected implementation with the same layout as the language model."""
+    from megatron.core.ops.loss import tiled_cross_entropy as tiled
+
+    config, kwargs = configuration(tp_group, torch.bfloat16)
+    config.cross_entropy_fusion_impl = "tiled"
+    kwargs["padded_vocab_size"] = 8192 * tp_group.size()
+    seen = []
+    original = tiled.tiled_cross_entropy
+
+    def record(logits, labels, group):
+        seen.append(logits.shape)
+        return original(logits, labels, group)
+
+    monkeypatch.setattr(tiled, "tiled_cross_entropy", record)
+    _warmup_training_kernels(config, tp_group=tp_group, **kwargs)
+    assert seen == [(8, 2, 8192)] * 2

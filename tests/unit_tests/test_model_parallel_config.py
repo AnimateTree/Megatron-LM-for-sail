@@ -303,6 +303,17 @@ def test_te_cross_entropy_loss_fusion_is_allowed_in_model_parallel_config():
     assert config.cross_entropy_fusion_impl == 'te'
 
 
+def test_tiled_cross_entropy_cli(monkeypatch):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["train.py", "--cross-entropy-loss-fusion", "--cross-entropy-fusion-impl", "tiled"],
+    )
+    args = parse_args()
+    assert args.cross_entropy_loss_fusion
+    assert args.cross_entropy_fusion_impl == "tiled"
+
+
 def test_native_cross_entropy_loss_fusion_is_allowed():
     config = ModelParallelConfig(cross_entropy_loss_fusion=True, cross_entropy_fusion_impl='native')
 

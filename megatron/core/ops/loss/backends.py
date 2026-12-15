@@ -10,6 +10,7 @@ from typing import Callable, Optional
 import torch
 
 from megatron.core.extensions.transformer_engine import te_cross_entropy
+from megatron.core.ops._backends import require
 from megatron.core.ops.loss.cross_entropy import unfused_cross_entropy
 from megatron.core.ops.loss.fused_cross_entropy import (
     fused_vocab_parallel_cross_entropy as _fused_ce,
@@ -35,10 +36,10 @@ def select_cross_entropy(
     Shared by every provider: the choice depends on the config, not on which backend supplies
     the rest of the model, which is how it behaved before this was a provider decision.
     """
-    if cross_entropy_fusion_impl not in ("native", "te", "linear"):
+    if cross_entropy_fusion_impl not in ("native", "te", "linear", "tiled"):
         raise ValueError(
             f"unknown cross_entropy_fusion_impl={cross_entropy_fusion_impl!r}. "
-            "Valid choices: native, te, linear"
+            "Valid choices: native, te, linear, tiled"
         )
     # Linear + CE fusion is performed by the output layer, before this logits-only
     # target is called. Keep an unfused target for separately materialized logits;
@@ -47,6 +48,11 @@ def select_cross_entropy(
         return unfused_cross_entropy
     if cross_entropy_fusion_impl == "native":
         return _fused_ce
+    if cross_entropy_fusion_impl == "tiled":
+        require("triton", needed_by="tiled cross entropy")
+        from megatron.core.ops.loss.tiled_cross_entropy import tiled_cross_entropy
+
+        return tiled_cross_entropy
 
     # Full-iteration CUDA graphs capture the loss too, which TE only supports from 2.7.0.
     capturable = cuda_graph_impl == "full_iteration"
