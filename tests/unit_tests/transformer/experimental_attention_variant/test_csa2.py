@@ -496,6 +496,85 @@ def _forward(layers, state):
     return outputs, inputs
 
 
+@pytest.mark.parametrize("ratio", [1, 2])
+@pytest.mark.parametrize("candidates", [False, True])
+@pytest.mark.parametrize("cp_size,per_token", [(1, False), (2, False), (2, True)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_chunked_native_indexer_matches_reference(
+    monkeypatch, ratio, candidates, cp_size, per_token, dtype
+):
+    """Cover the partial tile, blocked keys, padding, shared K and upstream loss scaling."""
+    from megatron.core.transformer.experimental_attention_variant import csa2
+    from megatron.core.transformer.experimental_attention_variant.csa_utils import csa2_native
+
+    generator = torch.Generator().manual_seed(1234)
+    rows, keys = 263, 37
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=generator, dtype=dtype, requires_grad=True)
+
+    cfg, layers = _setup()
+    layer = layers[0]
+    cfg.calculate_per_token_loss = per_token
+    layer.indexer.compress_ratio = ratio
+    q, k, w = rand(rows, 2, 8), rand(keys, 8), rand(rows, 2)
+    query, local, shared = rand(rows, 2, 8), rand(rows, 8), rand(keys, 1, 8)
+    pos, cols = torch.arange(rows), torch.arange(keys)
+    valid = pos % 17 != 0
+    layout = SimpleNamespace(
+        valid_tokens=valid,
+        position_ids=pos,
+        sequence_ids=pos // 150,
+        cp_size=cp_size,
+        cu_seqlens=torch.tensor([0, 150, int(valid.sum()) * cp_size]),
+    )
+    compressed = SimpleNamespace(
+        valid_groups=cols % 7 != 0, position_ids=cols * ratio, sequence_ids=cols // 20
+    )
+    mask = torch.rand(rows, keys, generator=generator) > 0.4 if candidates else None
+    window = pos[:, None] - torch.arange(4)
+    tiles = []
+    original = csa2_native.compute_dsa_indexer_loss
+
+    def observe(scores, *args, **kwargs):
+        tiles.append(scores.size(1))
+        return original(scores, *args, **kwargs)
+
+    monkeypatch.setattr(csa2_native, "compute_dsa_indexer_loss", observe)
+
+    def run(enabled):
+        monkeypatch.setattr(csa2, "_CHUNK_NATIVE_INDEXER", enabled)
+        scores = layer.indexer._score_projected(
+            q, k, w, candidates=mask, thd_layout=layout, compressed_layout=compressed
+        )
+        indices = layer.indexer.select_indices(scores.detach())
+        loss = layer._compute_indexer_loss(
+            query, local, shared, window, indices, scores, thd_layout=layout
+        )
+        grads = torch.autograd.grad(loss * 0.125, (q, k, w, query, shared), allow_unused=True)
+        assert grads[-2:] == (None, None)
+        return indices, scores.detach(), loss.detach(), *grads[:3]
+
+    reference = run(False)
+    actual = run(True)
+    assert tiles == [256, 7]
+    assert torch.equal(actual[0], reference[0])
+    for value, expected in zip(actual[1:3], reference[1:3]):
+        torch.testing.assert_close(value, expected, atol=1e-6, rtol=1e-5)
+    for value, expected in zip(actual[3:], reference[3:]):
+        error = (value.float() - expected.float()).norm()
+        tolerance = 3e-3 if dtype == torch.bfloat16 else 1e-5
+        assert error < tolerance * expected.float().norm()
+
+
+def test_native_csa2_teacher_tile_budget():
+    from megatron.core.transformer.experimental_attention_variant.csa_utils.csa2_native import (
+        _tiles,
+    )
+
+    assert list(_tiles(65, 65536, 64)) == [slice(0, 32), slice(32, 64), slice(64, 65)]
+
+
 def test_shared_owners_receive_main_and_auxiliary_gradients(monkeypatch):
     monkeypatch.setattr(DSAIndexerLossLoggingHelper, "save_loss_to_tracker", lambda **kwargs: None)
     DSAIndexerLossAutoScaler.set_loss_scale(torch.tensor(1.0))

@@ -21,6 +21,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from megatron.core.component_nvtx import component
+from megatron.core.env_flags import env_flag
 from megatron.core.fp8_utils import get_fp8_disabled_context
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
 from megatron.core.ops._backends import require
@@ -77,6 +78,7 @@ from .csa_utils.csa2_indexer import (
     fused_csa2_indexer_sparse_attn,
     prepare_csa2_indexer_inputs,
 )
+from .csa_utils.csa2_native import ChunkedDenseLoss, ChunkedScores
 from .csa_utils.csa2_shared_state import (
     CSA2SharedStatePlan,
     gather_shared_state,
@@ -707,6 +709,9 @@ class CSA2IndexerSubmodules:
     linear_weights_proj: ModuleSpec | type
 
 
+_CHUNK_NATIVE_INDEXER = env_flag("MCORE_CSA2_CHUNK_NATIVE_INDEXER", False)
+
+
 class CSA2Indexer(MegatronModule):
     """Select global positions using keys derived from the pre-RoPE compressor latent."""
 
@@ -911,8 +916,11 @@ class CSA2Indexer(MegatronModule):
             )
         scaled_weights = weights.float() * (self.head_dim**-0.5 * self.n_heads**-0.5)
         if thd_layout is not None:
-            scores = torch.einsum("thd,cd->thc", q.float(), k.float()).relu()
-            scores = (scores * scaled_weights.unsqueeze(-1)).sum(dim=1)
+            if _CHUNK_NATIVE_INDEXER and not self.config.dsa_indexer_use_sparse_loss:
+                scores = ChunkedScores.apply(q, k, scaled_weights)
+            else:
+                scores = torch.einsum("thd,cd->thc", q.float(), k.float()).relu()
+                scores = (scores * scaled_weights.unsqueeze(-1)).sum(dim=1)
             valid = (
                 thd_layout.valid_tokens[:, None]
                 & compressed_layout.valid_groups[None, :]
@@ -1438,6 +1446,30 @@ class CompressedSparseAttention2(MegatronModule):
             window_indices.unsqueeze(0) if thd_layout is not None else window_indices,
             self.softmax_scale,
         )
+        if (
+            _CHUNK_NATIVE_INDEXER
+            and thd_layout is not None
+            and not self.config.dsa_indexer_use_sparse_loss
+            and self.pg_collection.tp.size() == 1
+        ):
+            loss = ChunkedDenseLoss.apply(
+                scores,
+                global_indices,
+                teacher_query.detach(),
+                global_kv.detach(),
+                thd_layout.valid_tokens,
+                non_compressed_lse,
+                self.softmax_scale,
+                self.config.dsa_indexer_loss_coeff,
+                self.pg_collection,
+            )
+            # Normalize once across all tiles. CP requires the global token count.
+            if self.config.calculate_per_token_loss:
+                return loss
+            if thd_layout.cp_size > 1:
+                return loss / thd_layout.cu_seqlens[-1].float().clamp_min(1)
+            return loss / thd_layout.valid_tokens.float().sum().clamp_min(1)
+
         mask = torch.zeros_like(scores).masked_fill(torch.isneginf(scores), -torch.inf)
         num_heads = query.shape[1] if thd_layout is not None else query.shape[2]
         query_valid_rows = None

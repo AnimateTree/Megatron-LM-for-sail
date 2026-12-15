@@ -607,6 +607,21 @@ ratio. The validated environment is GB200, PyTorch nv26.09, Transformer Engine
 individual V4.1 component PRs do not install or embed that backend.
 
 
+## Tiling the native CSA2 indexer
+
+Set `MCORE_CSA2_CHUNK_NATIVE_INDEXER=1` before starting training to tile the native
+packed (THD) indexer with dense supervision. For example, use it with
+`DSV41_NATIVE_INDEXER=1` and BF16 selection. The switch is off by default.
+The scorer recomputes per-head activations in backward. With TP=1, the dense KL
+path also computes and saves the score derivative one query tile at a time.
+The fused indexer, sparse loss and SBHD paths keep their original behavior.
+
+Each FP32 per-head score tile targets at most 512 MiB, with a minimum of one
+query. At 64 heads and 65,536 keys this gives 32 queries per teacher tile.
+Aggregated scores, their derivatives and Top-K sorting still span the key range.
+The trade-offs are extra computation and small floating-point differences from
+the order of gradient and loss accumulation.
+
 ## Performance switches
 
 The optimizations below speed up the 16-GPU 64K proxy on GB300: 40 V/E blocks, hidden size
