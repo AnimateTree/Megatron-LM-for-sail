@@ -15,8 +15,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+import megatron.core.fusions.fused_gated_residual as grt
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-from megatron.core.transformer import gated_residual_triton as grt
 from megatron.core.transformer.gated_residual import GatedResidualModule
 from megatron.core.transformer.module import convert_module_to_dtype_except_fp32_marked
 from megatron.core.transformer.transformer_config import TransformerConfig

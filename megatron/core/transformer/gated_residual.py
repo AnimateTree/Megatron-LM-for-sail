@@ -191,15 +191,18 @@ class GatedResidualModule(MegatronModule):
         self.hidden_size = config.hidden_size
         self.lowrank = config.hc_lowrank
         self.use_combine = use_combine
-        # deterministic_mode keeps the torch (torch.compile) path; otherwise the fused
-        # Triton kernels in gated_residual_triton.py run, which are not held to bitwise
-        # equality with the torch path. The fused kernels unroll at most four residual
-        # streams (Qwen4-Exp uses four); wider configs use the torch path.
-        from megatron.core.transformer.gated_residual_triton import HAVE_TRITON, MAX_FUSED_STREAMS
+        # Resolve the fusion ops once. Device and dtype checks still run per input.
+        from megatron.core.fusions import fused_gated_residual
 
         self.use_fused_kernels = (
-            HAVE_TRITON and not config.deterministic_mode and self.n <= MAX_FUSED_STREAMS
+            fused_gated_residual.HAVE_TRITON
+            and not config.deterministic_mode
+            and self.n <= fused_gated_residual.MAX_FUSED_STREAMS
         )
+        self._fused_gates = fused_gated_residual.fused_gated_residual_gates
+        self._fused_write_back = fused_gated_residual.fused_gated_residual_write_back
+        self._residual_grad_link_cls = fused_gated_residual.ResidualGradLink
+
         # (hidden_states, ResidualGradLink) of the last forward, consumed by the write-back of
         # the same sublayer call; see fused_h_res_h_post_bda.
         self._pending_residual_grad_link = None
@@ -268,9 +271,7 @@ class GatedResidualModule(MegatronModule):
         # is a no-op.
         gemm_dtype = self.input_mix_weight_down.weight.dtype
         if self._uses_fused_gates(hidden_states):
-            from megatron.core.transformer.gated_residual_triton import fused_gated_residual_gates
-
-            return fused_gated_residual_gates(
+            return self._fused_gates(
                 hidden_states,
                 self.hc_norm.weight,
                 self.input_mix_weight_down.weight,
@@ -354,9 +355,7 @@ class GatedResidualModule(MegatronModule):
                 and hidden_states.requires_grad
                 and self._uses_fused_gates(hidden_states)
             ):
-                from megatron.core.transformer.gated_residual_triton import ResidualGradLink
-
-                link = ResidualGradLink()
+                link = self._residual_grad_link_cls()
                 self._pending_residual_grad_link = (hidden_states, link)
             outputs = self._compute_mixed_and_gwrite(hidden_states, link)
 
@@ -396,18 +395,12 @@ class GatedResidualModule(MegatronModule):
         if dropout_prob == 0.0 or not training:
             write_back = _native_gr_write_back
             if self.use_fused_kernels and original_residual.is_cuda:
-                from megatron.core.transformer.gated_residual_triton import (
-                    fused_gated_residual_write_back,
-                )
-
-                write_back = fused_gated_residual_write_back
+                write_back = self._fused_write_back
                 # Only for the residual the linked gates consumed (not, e.g., a CUDA-graph
                 # output standing in for it) and outside a checkpoint, whose recompute would
                 # rebuild the write-back without the gates.
                 if manager is None and pending is not None and pending[0] is original_residual:
-                    return fused_gated_residual_write_back(
-                        original_residual, h_post, x, bias, pending[1]
-                    )
+                    return write_back(original_residual, h_post, x, bias, pending[1])
             if manager is not None:
                 from megatron.core.tensor_parallel.random import CheckpointWithoutOutput
 

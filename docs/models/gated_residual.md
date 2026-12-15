@@ -68,7 +68,7 @@ rejected as not validated; `use_fused_mhc` is mHC-only; TP>1 without `sequence_p
 
 ## Fused kernels
 
-`gated_residual_triton.py` fuses the gate computation (group RMSNorm, the two
+`megatron/core/fusions/fused_gated_residual.py` fuses the gate computation (group RMSNorm, the two
 low-rank GEMM epilogues, read/write gates, the `mixed` contraction) and the
 write-back into Triton kernels. They run for 16-bit gate weights on CUDA with
 at most four residual streams; `deterministic_mode`, fp32 gate weights, and

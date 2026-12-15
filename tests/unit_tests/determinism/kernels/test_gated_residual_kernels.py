@@ -4,7 +4,7 @@
 
 Two paths compute the same sublayer call (read gate, write gate, write-back):
 
-* the fused Triton kernels of ``gated_residual_triton.py`` (``deterministic_mode=False``):
+* the fused Triton kernels of ``fused_gated_residual.py`` (``deterministic_mode=False``):
   every reduction is a fixed-order partial-sum buffer, replayed here at kernel level (gates,
   write-back) and through ``GatedResidualModule`` with the residual gradient handed from the
   write-back to the gates' backward;
@@ -18,8 +18,8 @@ reductions); that path is replayed on the accumulated ``main_grad`` buffers.
 import pytest
 import torch
 
+import megatron.core.fusions.fused_gated_residual as grt
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-from megatron.core.transformer import gated_residual_triton as grt
 from megatron.core.transformer.gated_residual import GatedResidualModule
 from megatron.core.transformer.module import convert_module_to_dtype_except_fp32_marked
 from megatron.core.transformer.transformer_config import TransformerConfig

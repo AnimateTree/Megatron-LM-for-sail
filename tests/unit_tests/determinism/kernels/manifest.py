@@ -1278,7 +1278,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="gated_residual",
         sources=(
             "megatron/core/transformer/gated_residual.py",
-            "megatron/core/transformer/gated_residual_triton.py",
+            "megatron/core/fusions/fused_gated_residual.py",
         ),
         tests=(K + "test_gated_residual_kernels.py",),
         kind="triton",
