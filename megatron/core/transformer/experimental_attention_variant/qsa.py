@@ -31,7 +31,6 @@ Three execution paths share the selection semantics:
 """
 
 import math
-import os
 from dataclasses import dataclass
 from typing import NamedTuple, Optional, Tuple, Union
 
@@ -40,6 +39,7 @@ from torch import Tensor
 
 from megatron.core.fp8_utils import get_fp8_disabled_context
 from megatron.core.models.common.embeddings.rope_utils import apply_rotary_pos_emb
+from megatron.core.ops.attention.qsa.backends import select_sparse_backend
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.attention import SelfAttention, SelfAttentionSubmodules
@@ -893,12 +893,7 @@ def _require_qsa_kernel_support(config: TransformerConfig, tp_size: int) -> None
     Checked once, when a QSA layer that uses them is built, so that an unsupported device or
     shape fails with its cause instead of inside a kernel launch.
     """
-    if os.environ.get("MCORE_QSA_SPARSE_BACKEND", "") in (
-        "miles",
-        "miles_triton",
-        "ppu_fa3",
-        "fa3",
-    ):
+    if select_sparse_backend(config) in ("miles", "miles_triton", "ppu_fa3", "fa3"):
         return
     sparse = config.qsa_use_sparse_attention
     fused_loss = config.qsa_indexer_loss_impl == "fused" and bool(config.qsa_indexer_loss_coeff)
@@ -1404,7 +1399,7 @@ class QSASelfAttention(SelfAttention):
         block_indices = block_indices + selection.attn_block_offsets.view(1, s, 1)
         block_counts = 1 + picked.sum(dim=-1)  # [b, s]
 
-        sparse_backend = os.environ.get("MCORE_QSA_SPARSE_BACKEND", "")
+        sparse_backend = select_sparse_backend(self.config)
         if sparse_backend in ("ppu_fa3", "fa3"):
             from megatron.core.transformer.experimental_attention_variant.ops.fa3_qsa_attn import (
                 fa3_qsa_sparse_attention,
@@ -1423,9 +1418,7 @@ class QSASelfAttention(SelfAttention):
                 cu_seqlens is not None,
             )
         elif sparse_backend in ("miles", "miles_triton"):
-            from megatron.core.transformer.experimental_attention_variant.ops.miles_qsa_attn import (
-                miles_qsa_sparse_attention,
-            )
+            from megatron.core.ops.attention.qsa.kernels.miles import miles_qsa_sparse_attention
 
             core_out = miles_qsa_sparse_attention(
                 q_bt,
