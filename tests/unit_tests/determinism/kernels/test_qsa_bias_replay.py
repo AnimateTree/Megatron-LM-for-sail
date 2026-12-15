@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Replay the QSA bias adapter."""
+"""Replay the QSA bias adapter and check the cached plan against the dynamic path."""
 
 from types import SimpleNamespace
 
@@ -9,7 +9,7 @@ import torch
 
 pytest.importorskip("triton")
 
-
+from megatron.core.ops.attention.qsa.kernels import backward as bw
 from megatron.core.ops.attention.qsa.kernels import forward as fw
 from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact, seeded
 
@@ -40,4 +40,35 @@ def test_qsa_bias_replay(tokens, heads, kv_heads, k):
         return fw.try_bias_attention(q, key, val, selection, ids, counts, 0.0625, 4)
 
     inputs = q, key, val
-    assert_replays_bit_exact(run, inputs, what="QSA bias sparse attention")
+    grad = torch.randn_like(q)
+    selection.token_offsets = torch.zeros_like(own)
+    baseline = run(*inputs)
+    refs = torch.autograd.grad(baseline, inputs, grad)
+    selection.token_offsets = None
+    from unittest.mock import patch
+
+    with patch.object(bw, "_causal_plan", wraps=bw._causal_plan) as plan:
+        out = run(*inputs)
+        grads = torch.autograd.grad(out, inputs, grad)
+        if not torch.are_deterministic_algorithms_enabled():
+            plan.assert_called_once()
+    for got, ref in zip((out, *grads), (baseline, *refs)):
+        assert torch.isfinite(got).all()
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)
+    assert_replays_bit_exact(run, inputs, what="QSA bias causal")
+
+
+def test_qsa_bias4_complete_storage():
+    """Every saved element, including unused upper tiles, has a defined value."""
+    seeded()
+    # The adapter retains a sentinel column in the underlying bitmap stride.
+    bitmap = torch.randint(2, (4096, 1026), device="cuda", dtype=torch.uint8)
+    sel = bitmap[:, :-1]
+    base = torch.arange(4096, device="cuda", dtype=torch.int32) % 2
+    bias = fw._build_bias4(sel, base).view(64, 64, 64, 64)
+    bias = bias.transpose(1, 2).reshape(4096, 4096)
+    pos = torch.arange(4096, device="cuda")
+    blocks = base[:, None] + pos[None, :] // 4
+    visible = (sel[pos[:, None], blocks] != 0) & (pos[:, None] >= pos[None, :])
+    assert torch.equal(bias == 0, visible)
+    assert torch.equal(torch.isneginf(bias), ~visible)

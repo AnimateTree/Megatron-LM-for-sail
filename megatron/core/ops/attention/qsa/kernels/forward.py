@@ -78,6 +78,31 @@ def _qsa_bias_kernel(
 
 
 @triton.jit
+def _qsa_bias4_kernel(SEL, BLKBASE, BIAS, NB, stride_st, N: tl.constexpr):
+    """One 64x64 causal tile per program, sharing one selection bit per four keys."""
+    pair = tl.program_id(0)
+    # Invert the triangular offset at pair + 0.5, as in _prep_pds_triangle.
+    qt = ((tl.sqrt(5.0 + 8.0 * pair) - 1.0) * 0.5).to(tl.int32)
+    kt = pair - qt * (qt + 1) // 2
+    rows = tl.arange(0, 64)
+    cols = tl.arange(0, 64)
+    qi = qt * 64 + rows
+    kj = kt * 64 + cols
+    base = tl.load(BLKBASE + qi)
+    block = base[:, None] + kt * 16 + tl.arange(0, 16)[None, :]
+    sel = tl.load(SEL + qi[:, None] * stride_st + block, mask=(block >= 0) & (block < NB), other=0)
+    selected = tl.reshape(tl.broadcast_to(sel[:, :, None], (64, 16, 4)), (64, 64))
+    ok = (selected != 0) & (kj[None, :] <= qi[:, None])
+    bias = tl.where(ok, 0.0, float("-inf")).to(tl.bfloat16)
+    offset = rows[:, None] * 64 + cols[None, :]
+    tl.store(BIAS + (qt * N + kt) * 4096 + offset, bias)
+    # Forward and both P/DS kernels only visit kt <= qt. Initialize the mirror
+    # too so a saved-tensor hook can safely copy the entire allocation.
+    if kt < qt:
+        tl.store(BIAS + (kt * N + qt) * 4096 + offset, float("-inf"))
+
+
+@triton.jit
 def _qsa_bias_attention_kernel(
     Q,
     KT,
@@ -104,11 +129,17 @@ def _qsa_bias_attention_kernel(
     BQ: tl.constexpr,
     BK: tl.constexpr,
     NQT: tl.constexpr,
+    OUT_BF16=None,
 ):
     # heavy first: query tile i walks the first i+1 key tiles of the causal triangle, so
     # launching the tail tiles first keeps the last wave from being the longest one
-    pid_t = NQT - 1 - tl.program_id(0)
-    pid_h = tl.program_id(1)
+    if OUT_BF16 is not None:
+        # The BF16 grid schedules all heads of a long query tile together.
+        pid_t = NQT - 1 - tl.program_id(1)
+        pid_h = tl.program_id(0)
+    else:
+        pid_t = NQT - 1 - tl.program_id(0)
+        pid_h = tl.program_id(1)
     kv_head = pid_h // GROUP
 
     offs_q = pid_t * BQ + tl.arange(0, BQ)
@@ -169,9 +200,26 @@ def _qsa_bias_attention_kernel(
         out,
         mask=q_mask[:, None],
     )
+    if OUT_BF16 is not None:
+        # Save the original FP32 output for backward and return a separate BF16 tensor.
+        tl.store(
+            OUT_BF16 + offs_q[:, None] * stride_ot + pid_h * stride_oh + offs_d[None, :],
+            out,
+            mask=q_mask[:, None],
+        )
     # m_i is in the log2 domain; only the max term needs the ln(2) factor
     lse = tl.where(m_i == float("-inf"), float("-inf"), m_i * 0.6931471805599453 + tl.log(l_safe))
     tl.store(LSE + pid_h * T + offs_q, lse, mask=q_mask)
+
+
+def _build_bias4(sel, blk_base):
+    """Build the full bias storage for a static BSHD causal plan with 4-token blocks."""
+    n = sel.shape[0] // 64
+    bias = torch.empty(n * n * 64 * 64, device=sel.device, dtype=torch.bfloat16)
+    _qsa_bias4_kernel[(n * (n + 1) // 2,)](
+        sel, blk_base, bias, sel.shape[1], sel.stride(0), N=n, num_warps=4
+    )
+    return bias
 
 
 def _build_bias(sel, lo, hi, blk_base, tok_base, klist, kcnt, block_size, bq, bk, t, nb):
@@ -215,24 +263,57 @@ class _TreeBackwardCtx:
 
 
 def _forward_fp32(
-    q, k, v, sel, lo, hi, blk_base, tok_base, block_first, block_last, scale, block_size, group
+    q,
+    k,
+    v,
+    sel,
+    lo,
+    hi,
+    blk_base,
+    tok_base,
+    block_first,
+    block_last,
+    scale,
+    block_size,
+    group,
+    saved_bias=None,
+    out_bf16=None,
 ):
     """Return FP32 output and row log-sum-exp for the bias attention path."""
     t, hq, d = q.shape
     # same tile geometry as the in-tree forward, so the tile list (and therefore the
     # bias, which is indexed by its slot) matches what the tree kernels would walk
     cfg = _launch_configs(block_size)[0]
-    klist, kcnt = build_tile_index(sel, block_first, block_last, cfg.bq, cfg.bk, block_size)
+    if saved_bias is None:
+        klist, kcnt = build_tile_index(sel, block_first, block_last, cfg.bq, cfg.bk, block_size)
+    else:
+        # The per-token bias still enforces sparse selection. Visit the causal
+        # envelope in ascending order, including any all-masked tiles.
+        n = t // cfg.bq
+        ids = torch.arange(n, device=q.device, dtype=torch.int32)
+        klist, kcnt = ids.expand(n, n).contiguous(), ids + 1
     # [T, Hkv, D] -> [Hkv, D, T]: one small transpose per call, reused by every head
     kt = k.permute(1, 2, 0).contiguous()
     nb = sel.shape[1]
-    bias = _build_bias(
-        sel, lo, hi, blk_base, tok_base, klist, kcnt, block_size, cfg.bq, cfg.bk, t, nb
-    )
+    # Only the unpacked BSHD adapter supplies a saved causal plan. Its lower
+    # bound and token base are zero, and each query's upper bound is its own row.
+    if (
+        saved_bias is not None
+        and (t, hq, k.shape[1], d, block_size, cfg.bq, cfg.bk) == (4096, 16, 2, 256, 4, 64, 64)
+        and sel.stride(1) == blk_base.stride(0) == 1
+    ):
+        bias = _build_bias4(sel, blk_base)
+    else:
+        bias = _build_bias(
+            sel, lo, hi, blk_base, tok_base, klist, kcnt, block_size, cfg.bq, cfg.bk, t, nb
+        )
+    if saved_bias is not None:
+        saved_bias.append(bias.view(klist.shape[0], klist.shape[1], -1))
     o = torch.empty(t, hq, d, device=q.device, dtype=torch.float32)
     lse = torch.empty(hq, t, device=q.device, dtype=torch.float32)
     nqt = klist.shape[0]
-    _qsa_bias_attention_kernel[(nqt, hq)](
+    grid = (hq, nqt) if out_bf16 is not None else (nqt, hq)
+    _qsa_bias_attention_kernel[grid](
         q,
         kt,
         v,
@@ -258,6 +339,7 @@ def _forward_fp32(
         BQ=cfg.bq,
         BK=cfg.bk,
         NQT=nqt,
+        OUT_BF16=out_bf16,
         num_warps=cfg.num_warps,
         num_stages=cfg.num_stages,
     )
@@ -267,10 +349,31 @@ def _forward_fp32(
 class _BiasAttention(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx, q, k, v, sel, lo, hi, blk_base, tok_base, block_first, block_last, scale, block_size
+        ctx,
+        q,
+        k,
+        v,
+        sel,
+        lo,
+        hi,
+        blk_base,
+        tok_base,
+        block_first,
+        block_last,
+        scale,
+        block_size,
+        causal=False,
     ):
         hq, hkv = q.shape[1], k.shape[1]
         group = hq // hkv
+        saved_bias = []
+        out_bf16 = None
+        if (
+            causal
+            and (q.shape[0], hq, hkv, q.shape[2], block_size) == (4096, 16, 2, 256, 4)
+            and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        ):
+            out_bf16 = torch.empty(q.shape, dtype=q.dtype, device=q.device)
         o, lse = _forward_fp32(
             q,
             k,
@@ -285,19 +388,36 @@ class _BiasAttention(torch.autograd.Function):
             scale,
             block_size,
             group,
+            saved_bias if causal else None,
+            out_bf16=out_bf16,
         )
         ctx.save_for_backward(
-            q, k, v, sel, lo, hi, blk_base, tok_base, block_first, block_last, o, lse
+            q, k, v, sel, lo, hi, blk_base, tok_base, block_first, block_last, o, lse, *saved_bias
         )
         ctx.scale = scale
         ctx.group = group
         ctx.block_size = block_size
-        return o.to(q.dtype)
+        return out_bf16 if out_bf16 is not None else o.to(q.dtype)
 
     @staticmethod
     def backward(ctx, grad_out):
-        tree_ctx = _TreeBackwardCtx(ctx.saved_tensors, ctx.scale, ctx.group, ctx.block_size)
-        return _QSABlockSparseAttn.backward(tree_ctx, grad_out)
+        saved = ctx.saved_tensors
+        extra = (None,) if len(ctx.needs_input_grad) == 13 else ()
+        if len(ctx.needs_input_grad) > 12 and not torch.are_deterministic_algorithms_enabled():
+            from .backward import maybe_backward
+
+            ret = maybe_backward(
+                *saved[:12],
+                grad_out.contiguous().to(saved[0].dtype),
+                ctx.scale,
+                ctx.group,
+                ctx.block_size,
+                saved_bias=saved[12] if len(saved) > 12 else None,
+            )
+            if ret is not None:
+                return ret + extra
+        tree_ctx = _TreeBackwardCtx(saved[:12], ctx.scale, ctx.group, ctx.block_size)
+        return _QSABlockSparseAttn.backward(tree_ctx, grad_out) + extra
 
 
 def _unsupported(t, hq, hkv, d, bq, bk, maxc):
@@ -358,10 +478,23 @@ def try_bias_attention(
     ids = block_indices.reshape(t, -1).to(torch.long)
     counts = block_counts.reshape(t).to(torch.long)
     valid = torch.arange(ids.shape[1], device=ids.device)[None, :] < counts[:, None]
-    rows = torch.arange(t, device=ids.device)[:, None].expand_as(ids)
     num_blocks = selection.attn_block_bases.numel()
-    sel = torch.zeros(t, num_blocks, dtype=torch.uint8, device=ids.device)
-    sel[rows[valid], ids[valid]] = 1
+    causal = (
+        selection.token_offsets is None
+        and cfg.bq == cfg.bk == 64
+        and t <= 4096
+        and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        and not torch.are_deterministic_algorithms_enabled()
+    )
+    if causal:
+        # Repeated invalid ids write the same constant to an unused column.
+        bitmap = torch.zeros(t, num_blocks + 1, dtype=torch.uint8, device=ids.device)
+        bitmap.scatter_(1, torch.where(valid, ids, num_blocks), 1)
+        sel = bitmap[:, :num_blocks]
+    else:
+        rows = torch.arange(t, device=ids.device)[:, None].expand_as(ids)
+        sel = torch.zeros(t, num_blocks, dtype=torch.uint8, device=ids.device)
+        sel[rows[valid], ids[valid]] = 1
 
     # BSHD leaves the offsets unset; its single document starts at token 0
     if selection.token_offsets is None:
@@ -389,5 +522,6 @@ def try_bias_attention(
         block_last,
         scale,
         block_size,
+        causal,
     )
     return out.view(b, s, hq, d)

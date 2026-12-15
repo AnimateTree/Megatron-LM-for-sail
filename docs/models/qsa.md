@@ -111,6 +111,11 @@ Explicit attention backends take precedence. Unsupported inputs use the
 bitmap kernel within its existing limits. The fast path limits its mask
 buffer to 1 GiB.
 
+Unpacked inputs of up to 4096 tokens with 64-by-64 tiles can reuse the
+causal mask in backward. The 4096-token, 16-query-head, 2-key-head case
+uses a split key and value reduction with four-token blocks. Packed
+sequences retain their per-document bounds.
+
 ## Indexer training (sparse KL)
 
 `qsa_indexer_loss_coeff > 0` enables block-granularity sparse KL distillation

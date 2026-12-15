@@ -1222,7 +1222,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="qsa_bias_attention",
-        sources=("megatron/core/ops/attention/qsa/kernels/forward.py",),
+        sources=(
+            "megatron/core/ops/attention/qsa/kernels/forward.py",
+            "megatron/core/ops/attention/qsa/kernels/backward.py",
+        ),
         tests=(K + "test_qsa_bias_replay.py",),
         kind="triton",
         notes="Sparse additive bias and selected tile boundaries.",
