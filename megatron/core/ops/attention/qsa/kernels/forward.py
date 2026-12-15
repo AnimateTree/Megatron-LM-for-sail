@@ -14,6 +14,7 @@ from megatron.core.ops.attention.qsa.kernels.block_sparse_attention import (  # 
     _QSABlockSparseAttn,
     build_tile_index,
 )
+from megatron.core.ops.attention.qsa.layout_inputs import TeacherScores
 
 _SUPPORTED_DIMS = (256,)
 # The bias is O(nqt * maxc * BQ * BK) per call (34 MB at T=4096); refuse to allocate past
@@ -130,6 +131,7 @@ def _qsa_bias_attention_kernel(
     BK: tl.constexpr,
     NQT: tl.constexpr,
     OUT_BF16=None,
+    SCORES=None,
 ):
     # heavy first: query tile i walks the first i+1 key tiles of the causal triangle, so
     # launching the tail tiles first keeps the last wave from being the longest one
@@ -176,7 +178,15 @@ def _qsa_bias_attention_kernel(
             mask=k_in[None, :],
             other=0.0,
         )
-        s = tl.dot(q, k_tile) * scale2 + tl.load(bptr + i * BQ * BK + boff)
+        raw = tl.dot(q, k_tile)
+        if SCORES is not None:
+            # Query tile t has t+1 key tiles. Keep each head's keys contiguous
+            # across tiles to match the layout teacher's FP32 reduction order.
+            base = pid_t * (pid_t + 1) // 2 * 65536
+            stride = (pid_t + 1) * 64
+            row = pid_h * 64 + rows
+            tl.store(SCORES + base + row[:, None] * stride + offs_k[None, :], raw.to(tl.bfloat16))
+        s = raw * scale2 + tl.load(bptr + i * BQ * BK + boff)
 
         m_new = tl.maximum(m_i, tl.max(s, axis=1))
         m_use = tl.where(m_new == float("-inf"), 0.0, m_new)
@@ -278,6 +288,7 @@ def _forward_fp32(
     group,
     saved_bias=None,
     out_bf16=None,
+    scores=None,
 ):
     """Return FP32 output and row log-sum-exp for the bias attention path."""
     t, hq, d = q.shape
@@ -340,6 +351,7 @@ def _forward_fp32(
         BK=cfg.bk,
         NQT=nqt,
         OUT_BF16=out_bf16,
+        SCORES=scores,
         num_warps=cfg.num_warps,
         num_stages=cfg.num_stages,
     )
@@ -363,6 +375,7 @@ class _BiasAttention(torch.autograd.Function):
         scale,
         block_size,
         causal=False,
+        return_scores=False,
     ):
         hq, hkv = q.shape[1], k.shape[1]
         group = hq // hkv
@@ -374,6 +387,7 @@ class _BiasAttention(torch.autograd.Function):
             and q.dtype == k.dtype == v.dtype == torch.bfloat16
         ):
             out_bf16 = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+        scores = q.new_empty(2080 * 16 * 64 * 64) if return_scores else None
         o, lse = _forward_fp32(
             q,
             k,
@@ -390,6 +404,7 @@ class _BiasAttention(torch.autograd.Function):
             group,
             saved_bias if causal else None,
             out_bf16=out_bf16,
+            scores=scores,
         )
         ctx.save_for_backward(
             q, k, v, sel, lo, hi, blk_base, tok_base, block_first, block_last, o, lse, *saved_bias
@@ -397,12 +412,17 @@ class _BiasAttention(torch.autograd.Function):
         ctx.scale = scale
         ctx.group = group
         ctx.block_size = block_size
-        return out_bf16 if out_bf16 is not None else o.to(q.dtype)
+        output = out_bf16 if out_bf16 is not None else o.to(q.dtype)
+        if scores is not None:
+            ctx.mark_non_differentiable(scores)
+            ctx.set_materialize_grads(False)
+            return output, scores
+        return output
 
     @staticmethod
-    def backward(ctx, grad_out):
+    def backward(ctx, grad_out, grad_scores=None):
         saved = ctx.saved_tensors
-        extra = (None,) if len(ctx.needs_input_grad) == 13 else ()
+        extra = (None,) * (len(ctx.needs_input_grad) - 12)
         if len(ctx.needs_input_grad) > 12 and not torch.are_deterministic_algorithms_enabled():
             from .backward import maybe_backward
 
@@ -442,12 +462,16 @@ def try_bias_attention(
     block_counts: Tensor,
     scale: float,
     block_size: int,
+    *,
+    teacher_cache: TeacherScores | None = None,
 ) -> Tensor | None:
     """Return the bias attention result, or ``None`` to use the bitmap kernel.
 
     ``q``/``k``/``v`` are ``[b, s, h, d]`` with ``b == 1`` and ``d == 256``.
     The block indices, counts and offsets use the same layout as the bitmap kernel.
     """
+    if teacher_cache is not None and teacher_cache.data is not None:
+        raise ValueError("QSA teacher scores must be consumed before reuse")
     b, s, hq, d = q.shape
     hkv = k.shape[2]
     if (
@@ -509,6 +533,14 @@ def try_bias_attention(
     block_first = selection.attn_block_bases.to(torch.int32)
     block_last = (selection.attn_block_ends.to(torch.int64) - 1).to(torch.int32)
 
+    return_scores = (
+        teacher_cache is not None
+        and causal
+        and (t, hq, hkv, d, block_size) == (4096, 16, 2, 256, 4)
+        and q.is_cuda
+        and q.device.index == torch.cuda.current_device()
+        and not torch.cuda.is_current_stream_capturing()
+    )
     out = _BiasAttention.apply(
         q_f,
         k_f,
@@ -523,5 +555,8 @@ def try_bias_attention(
         scale,
         block_size,
         causal,
+        return_scores,
     )
+    if return_scores:
+        out, teacher_cache.data = out
     return out.view(b, s, hq, d)

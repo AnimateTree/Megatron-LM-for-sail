@@ -39,6 +39,22 @@ def test_qsa_bias_replay(tokens, heads, kv_heads, k):
     def run(q, key, val):
         return fw.try_bias_attention(q, key, val, selection, ids, counts, 0.0625, 4)
 
+    if tokens == 4096 and not torch.are_deterministic_algorithms_enabled():
+        from megatron.core.ops.attention.qsa.layout_inputs import TeacherScores
+
+        def with_scores(q, key, val):
+            cache = TeacherScores()
+            out = fw.try_bias_attention(
+                q, key, val, selection, ids, counts, 0.0625, 4, teacher_cache=cache
+            )
+            scores = cache.take()
+            assert scores is not None and not scores.requires_grad
+            assert cache.take() is None
+            return out, scores
+
+        assert_replays_bit_exact(
+            with_scores, (q, key, val), backward=False, what="QSA packed teacher scores"
+        )
     inputs = q, key, val
     grad = torch.randn_like(q)
     selection.token_offsets = torch.zeros_like(own)

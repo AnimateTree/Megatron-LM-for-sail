@@ -121,6 +121,11 @@ block keys and accumulate repeated indices in FP32. Rounding may differ
 from BF16 scatter accumulation. Deterministic mode disables this atomic
 reduction.
 
+For a local, unpacked 4096-token sequence with 512 block slots and a
+chunk size of 256, the layout loss can reuse detached forward scores.
+The 260 MiB BF16 score buffer is consumed once by the teacher. Other
+shapes retain the chunked path.
+
 ## Indexer training (sparse KL)
 
 `qsa_indexer_loss_coeff > 0` enables block-granularity sparse KL distillation

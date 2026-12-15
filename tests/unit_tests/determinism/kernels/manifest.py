@@ -1238,6 +1238,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Replay deterministic index addition. The unordered phase kernel uses FP32 atomics.",
     ),
     KernelEntry(
+        name="qsa_layout_kl",
+        sources=(
+            "megatron/core/ops/attention/qsa/indexer_loss.py",
+            "megatron/core/ops/attention/qsa/layout_inputs.py",
+            "megatron/core/transformer/experimental_attention_variant/qsa.py",
+        ),
+        tests=(K + "test_qsa_layout_kl_replay.py",),
+        kind="triton",
+        notes="Teacher scores and fixed-order student block-key gradients.",
+    ),
+    KernelEntry(
         name="qsa_tile_index",
         sources=("megatron/core/ops/attention/qsa/kernels/block_sparse_attention.py",),
         tests=(K + "test_qsa_tile_index_replay.py",),

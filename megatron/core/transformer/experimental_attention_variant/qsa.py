@@ -40,6 +40,11 @@ from torch import Tensor
 from megatron.core.fp8_utils import get_fp8_disabled_context
 from megatron.core.models.common.embeddings.rope_utils import apply_rotary_pos_emb
 from megatron.core.ops.attention.qsa.backends import select_sparse_backend
+from megatron.core.ops.attention.qsa.layout_inputs import (
+    TeacherScores,
+    supports_student,
+    supports_teacher,
+)
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.attention import SelfAttention, SelfAttentionSubmodules
@@ -148,6 +153,53 @@ def _selected_student_scores(q: Tensor, keys: Tensor, blocks: Tensor) -> Tensor:
     # requiring a full materialization when the gather flattens the rows.
     dots = torch.bmm(selected.reshape(b * c, k, d), q.reshape(b * c, h, d).transpose(1, 2))
     return dots.float().relu().sum(dim=-1).view(b, c, k) / math.sqrt(d)
+
+
+def _bind_layout_kl(attn):
+    """Bind the optional layout implementations at construction, before the first step."""
+    attn._layout_teacher = attn._layout_student = None
+    if (
+        select_sparse_backend(attn.config) == "triton"
+        and attn.config.qsa_indexer_loss_impl == "layout"
+    ):
+        from megatron.core.ops.attention.qsa import indexer_loss as qsa_layout_kl
+
+        attn._layout_teacher = qsa_layout_kl.teacher
+        attn._layout_student = qsa_layout_kl.student
+
+
+def _layout_local_selection(attn, selection) -> bool:
+    """The layout kernels assume one unsharded sequence of four-token blocks."""
+    return (
+        (attn.pg_collection.tp is None or attn.pg_collection.tp.size() == 1)
+        and selection.q_positions is None
+        and selection.token_offsets is None
+        and attn.indexer.compress_ratio == 4
+        and not torch.are_deterministic_algorithms_enabled()
+    )
+
+
+def _layout_teacher_enabled(attn, q, k, selection, impl) -> bool:
+    """Use the bounded teacher only on validated BSHD inputs."""
+    return (
+        impl == "layout"
+        and getattr(attn, "_layout_teacher", None) is not None
+        and attn.hidden_size_per_attention_head == 256
+        and _layout_local_selection(attn, selection)
+        and supports_teacher(q, k, selection.order, selection.picked)
+    )
+
+
+def _layout_student_enabled(attn, selection, chunk) -> bool:
+    """The dKey reduction must match the original 256-query chunk boundaries."""
+    return (
+        getattr(attn, "_layout_student", None) is not None
+        and chunk == 256
+        and selection.block_offsets is None
+        and _layout_local_selection(attn, selection)
+        and supports_student(selection.q, selection.block_keys, selection.order, selection.picked)
+        and not torch.cuda.is_current_stream_capturing()
+    )
 
 
 class QSAIndexer(MegatronModule):
@@ -1096,6 +1148,7 @@ class QSASelfAttention(SelfAttention):
         # Detached main-path q/k of the current forward, stashed by _sparse_forward for the
         # fused indexer loss and consumed by _compute_indexer_loss.
         self._indexer_main_qk = None
+        _bind_layout_kl(self)
         _require_qsa_kernel_support(self.config, self.pg_collection.tp.size())
 
     @property
@@ -1134,6 +1187,7 @@ class QSASelfAttention(SelfAttention):
         loss_coeff = self.config.qsa_indexer_loss_coeff or 0.0
         train_indexer = self.training and loss_coeff > 0 and torch.is_grad_enabled()
 
+        teacher_kwargs = {}
         if self.config.qsa_dense_when_fits:
             # Every document fits the budget, so the selection is all visible blocks:
             # QSA is dense causal attention (config forbids the indexer loss here).
@@ -1149,7 +1203,17 @@ class QSASelfAttention(SelfAttention):
             # the block selection already implies, and is therefore not consumed here.
             # Padded batches are NOT supported on the sparse path: pad tokens would be
             # attended and eligible for selection. Use unpadded BSHD or packed THD.
-            output, bias, selection = self._sparse_forward(hidden_states, freqs, packed_seq_params)
+            if (
+                train_indexer
+                and packed_seq_params is None
+                and self.config.qsa_indexer_loss_impl == "layout"
+                and self._layout_teacher is not None
+                and self._layout_student is not None
+            ):
+                teacher_kwargs["teacher_cache"] = TeacherScores()
+            output, bias, selection = self._sparse_forward(
+                hidden_states, freqs, packed_seq_params, **teacher_kwargs
+            )
         else:
             assert packed_seq_params is None, (
                 "QSA dense-mask bridge supports BSHD only; use "
@@ -1191,7 +1255,12 @@ class QSASelfAttention(SelfAttention):
                     picked=picked & ~padding_mask.reshape(picked.shape[0], -1, 1)
                 )
             indexer_loss = self._compute_indexer_loss(
-                hidden_states, freqs, selection, loss_coeff, cu_seqlens=loss_cu_seqlens
+                hidden_states,
+                freqs,
+                selection,
+                loss_coeff,
+                cu_seqlens=loss_cu_seqlens,
+                **teacher_kwargs,
             )
             output = DSAIndexerLossAutoScaler.apply(output, indexer_loss)
             DSAIndexerLossLoggingHelper.save_loss_to_tracker(
@@ -1345,7 +1414,14 @@ class QSASelfAttention(SelfAttention):
         return self.linear_proj(core_out)
 
     @nvtx_decorator(message="QSA::sparse_attn")
-    def _sparse_forward(self, hidden_states, freqs, packed_seq_params):
+    def _sparse_forward(
+        self,
+        hidden_states,
+        freqs,
+        packed_seq_params,
+        *,
+        teacher_cache: Optional[TeacherScores] = None,
+    ):
         """Sparse kernel path: indexer selection -> sparse GQA over the selected blocks.
 
         The attention op is the in-tree CuTe DSL query-tile shared-superset kernel set, or
@@ -1397,8 +1473,16 @@ class QSASelfAttention(SelfAttention):
         q_bt = query.permute(1, 0, 2, 3)
         k_bt = key.permute(1, 0, 2, 3)
         v_bt = value.permute(1, 0, 2, 3)
-        if self._indexer_teacher_reuses_main_qk():
-            # The fused teacher reuses these (bit-identical to its own re-projection).
+        if self._indexer_teacher_reuses_main_qk() or (
+            getattr(self, "_layout_teacher", None) is not None
+            and self.training
+            and (self.config.qsa_indexer_loss_coeff or 0.0) > 0
+            and torch.is_grad_enabled()
+            and _layout_teacher_enabled(
+                self, q_bt, k_bt, selection, self.config.qsa_indexer_loss_impl
+            )
+        ):
+            # Both optimized teachers reuse the detached projections of this forward.
             self._indexer_main_qk = (q_bt.detach(), k_bt.detach())
 
         # Selection: the query's own block leads; the deterministic top-k follows.
@@ -1444,7 +1528,15 @@ class QSASelfAttention(SelfAttention):
                 self.hidden_size_per_attention_head**-0.5,
                 self.indexer.compress_ratio,
             )
-            core_out = try_bias_attention(*args)
+            if teacher_cache is not None and not (
+                selection.order.is_contiguous()
+                and _layout_student_enabled(self, selection, self.config.qsa_indexer_loss_chunk)
+                and _layout_teacher_enabled(
+                    self, q_bt, k_bt, selection, self.config.qsa_indexer_loss_impl
+                )
+            ):
+                teacher_cache = None
+            core_out = try_bias_attention(*args, teacher_cache=teacher_cache)
             if core_out is None:
                 core_out = triton_qsa_sparse_attention(*args)
         elif self.config.qsa_attn_backend == "cudnn":
@@ -1498,6 +1590,7 @@ class QSASelfAttention(SelfAttention):
         selection: QSASelection,
         loss_coeff: float,
         cu_seqlens: Optional[Tensor] = None,
+        teacher_cache: Optional[TeacherScores] = None,
     ) -> Tensor:
         """Sparse-KL distillation loss for the indexer (block granularity).
 
@@ -1539,12 +1632,18 @@ class QSASelfAttention(SelfAttention):
         causal_prefix = selection.q_positions is None
 
         main_qk, self._indexer_main_qk = self._indexer_main_qk, None
-        if impl == "fused" and main_qk is not None:
+        if main_qk is not None:
             q_bt, k_bt = main_qk
         else:
             q_bt, k_bt = self._indexer_teacher_qk(hidden_states, freqs, selection, cu_seqlens)
-        targets = self._indexer_targets(q_bt, k_bt, selection, impl)
-        del q_bt, k_bt
+        teacher_scores = teacher_cache.take() if teacher_cache is not None else None
+        if teacher_scores is None:
+            targets = self._indexer_targets(q_bt, k_bt, selection, impl)
+        else:
+            from megatron.core.ops.attention.qsa.indexer_loss import teacher_from_scores
+
+            targets = normalize_indexer_target_(teacher_from_scores(teacher_scores, order, picked))
+        del q_bt, k_bt, teacher_scores
 
         if impl == "fused":
             from megatron.core.transformer.experimental_attention_variant.ops.cute_qsa_indexer_loss import (  # pylint: disable=line-too-long
@@ -1584,6 +1683,15 @@ class QSASelfAttention(SelfAttention):
             and q_idx_all.size(2) == 4
             and not torch.are_deterministic_algorithms_enabled()
         )
+        if row_major and _layout_student_enabled(self, selection, chunk):
+            dots = self._layout_student(
+                selection.q, selection.block_keys, order, picked, causal=True
+            )
+            scores = dots.float().relu().sum(dim=-1).unsqueeze(0) / math.sqrt(d_idx)
+            log_probs = masked_log_softmax(scores, picked)
+            terms = targets * (torch.log(targets.clamp_min(1e-10)) - log_probs)
+            valid_rows = picked.any(dim=-1).sum()
+            return terms.masked_fill(~picked, 0.0).sum() / valid_rows.clamp_min(1) * loss_coeff
         for c0 in range(0, s, chunk):
             c1 = min(c0 + chunk, s)
             order_c = order[:, c0:c1]
@@ -1665,6 +1773,9 @@ class QSASelfAttention(SelfAttention):
         tp_size = tp_group.size() if tp_group is not None else 1
         if impl == "fused":
             return self._indexer_targets_fused(q_bt, k_bt, selection, scale, tp_group, tp_size)
+        if _layout_teacher_enabled(self, q_bt, k_bt, selection, impl):
+            mass = self._layout_teacher(q_bt, k_bt, selection.order, selection.picked)
+            return normalize_indexer_target_(mass)
         # Query-chunk size: pure memory staging. The softmax is over the last (token) axis
         # and `mass` accumulates per chunk, so the chunk size cannot change any result - it
         # only trades peak memory for kernel launches.
