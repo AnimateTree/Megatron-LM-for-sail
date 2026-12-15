@@ -1131,6 +1131,32 @@ def test_torch_chunk_gated_delta_rule_cuda_graph(
             torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("cp_size", [2, 4])
+def test_gdn_cp_permutation_replays_fwd_bwd(cp_size):
+    """Compare all three CP permutations against native autograd with strided gradients."""
+    from megatron.core.ssm.gated_delta_net.common import (
+        _build_head_perm_for_split_sections,
+        _build_thd_cp_a2a_perm,
+        _CPPermutation,
+    )
+
+    seeded()
+    cu = torch.tensor([0, 32, 80, 176], device="cuda", dtype=torch.int32)
+    idx, inv = _build_thd_cp_a2a_perm(cu, cp_size, 176)
+    head = _build_head_perm_for_split_sections((16, 24, 8, 12), cp_size, cu.device)
+    x = torch.randn(176, 1, 60, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    dy = torch.randn(60, 1, 176, device="cuda", dtype=x.dtype).transpose(0, 2)
+
+    for dim, index, inverse in ((-1, head, None), (0, idx, inv), (0, inv, None)):
+        expected = x.index_select(dim, index)
+        (expected_grad,) = torch.autograd.grad(expected, x, dy)
+        outputs, grads = assert_replays_bit_exact(
+            _CPPermutation.apply, (x, dim, index, inverse), grad_outputs={"out": dy}
+        )
+        torch.testing.assert_close(outputs["out"], expected, rtol=0, atol=0)
+        torch.testing.assert_close(grads["in[0]"], expected_grad, rtol=0, atol=0)
+
+
 def test_torch_chunk_gated_delta_rule_replays_fwd_bwd():
     """The path ``--deterministic-mode`` selects for GDN (FLA is not deterministic)."""
     from megatron.core.ssm.gated_delta_net.gdn import torch_chunk_gated_delta_rule

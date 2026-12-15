@@ -80,6 +80,25 @@ def _set_gdn_test_cp_partition_mode(packed_seq_params, cp_size, linear_cp_mode):
     return packed_seq_params
 
 
+@pytest.mark.parametrize("cp_size", [2, 4])
+def test_pack_cp_heads_matches_rank_major_reference(cp_size):
+    """Check packed projections and gradients with unequal sections and strided inputs."""
+    from megatron.core.ssm.gated_delta_net.common import _pack_cp_heads
+
+    widths = (16, 16, 32, 32, 4, 4)
+    x = torch.randn(24, 1, sum(widths) * 2, dtype=torch.bfloat16)[..., ::2].requires_grad_()
+    parts = x.split(widths, dim=-1)
+    expected = torch.cat(
+        [torch.cat([part.chunk(cp_size, dim=-1)[r] for part in parts], -1) for r in range(cp_size)]
+    ).flatten(0, 1)
+    actual = _pack_cp_heads(x, widths, cp_size)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    grad = torch.randn(expected.size(1), expected.size(0), dtype=x.dtype).t()
+    (reference_grad,) = torch.autograd.grad(expected, x, grad)
+    (actual_grad,) = torch.autograd.grad(actual, x, grad)
+    torch.testing.assert_close(actual_grad, reference_grad, rtol=0, atol=0)
+
+
 def test_gdn_pre_gated_delta_rule_fusion_defaults_to_disabled():
     config = _make_gdn_config()
     assert not config.gdn_pre_gated_delta_rule_fusion
