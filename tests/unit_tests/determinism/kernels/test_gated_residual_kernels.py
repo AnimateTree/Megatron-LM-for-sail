@@ -79,6 +79,52 @@ def test_fused_gates_replay_fwd_bwd(with_write_gate, fp32_residual):
 
 
 @needs_triton
+@pytest.mark.parametrize(
+    "rows,streams,hidden,zero_centered",
+    [(4096, 4, 2048, True), (264, 3, 256, False), (257, 2, 192, True), (63, 1, 160, False)],
+)
+def test_gated_residual_rebuilt_down_input(monkeypatch, rows, streams, hidden, zero_centered):
+    """The weight gradient must see exactly the BF16 input used by the forward GEMM.
+
+    264 rows leave an incomplete final norm split even though all mix tiles are full.
+    """
+    seeded()
+    width = streams * hidden
+    h = _bf16(rows, width).requires_grad_()
+    gamma = (0.1 * torch.randn(width, device="cuda")).requires_grad_()
+    down = _bf16(LOWRANK, width, scale=0.02).requires_grad_()
+    up = _bf16(width, LOWRANK, scale=0.02).requires_grad_()
+    inject = (0.02 * torch.randn(streams, width, device="cuda")).requires_grad_()
+    grad = (_bf16(rows, hidden), _bf16(rows, streams))
+    down.main_grad = torch.zeros_like(down, dtype=torch.float32)
+    down.grad_added_to_main_grad = False
+    with torch.no_grad():
+        expected = grt._launch_gates_fwd(
+            h, gamma, down, inject, EPS, streams, hidden, zero_centered
+        )[1]
+
+    inputs = []
+    accumulate = grt._accumulate_wgrad
+
+    def record_input(main_grad, grad_output, inp):
+        if main_grad is down.main_grad:
+            inputs.append(inp)
+        accumulate(main_grad, grad_output, inp)
+
+    monkeypatch.setattr(grt, "_accumulate_wgrad", record_input)
+    mixed, gate = grt.fused_gated_residual_gates(
+        h, gamma, down, up, inject, EPS, streams, zero_centered, accumulate_wgrad=True
+    )
+    # Only the residual and logits should be retained at full width.
+    saved = [t for t in mixed.grad_fn.saved_tensors if t is not None and t.shape == h.shape]
+    assert len(saved) == 2
+    grads = torch.autograd.grad((mixed, gate), (h, gamma, up, inject), grad)
+    assert all(torch.isfinite(g).all() for g in (*grads, down.main_grad))
+    assert len(inputs) == 1
+    assert torch.equal(inputs[0].view(torch.uint8), expected.view(torch.uint8))
+
+
+@needs_triton
 @pytest.mark.parametrize("with_bias", [False, True], ids=["no_bias", "bias"])
 @pytest.mark.parametrize("fp32_residual", [False, True], ids=["bf16_residual", "fp32_residual"])
 def test_fused_write_back_replays_fwd_bwd(with_bias, fp32_residual):

@@ -84,6 +84,10 @@ _WBF_BM, _WBF_BC = 4, 512
 _WBB_BM, _WBB_BC = 2, 256
 
 
+# Bound the generated code size of the two channel sweeps in the forward norm.
+_MAX_UNROLLED_TILES = 16
+
+
 def _next_pow2(x: int) -> int:
     return 1 << (max(int(x), 1) - 1).bit_length()
 
@@ -142,6 +146,7 @@ if HAVE_TRITON:
         ROUND_TF32: tl.constexpr,
         BM: tl.constexpr,
         BC: tl.constexpr,
+        UNROLL: tl.constexpr,
     ):
         """rstd, bf16 x̃ and the write-gate partials z for one (row block, stream j).
 
@@ -149,6 +154,7 @@ if HAVE_TRITON:
         accumulated elementwise and reduced once, so the loop bodies contain no cross-thread
         reductions; the stream is a grid axis so enough programs are in flight.
         """
+        STEP: tl.constexpr = C if UNROLL else BC
         NC: tl.constexpr = N * C
         rows = tl.program_id(0) * BM + tl.arange(0, BM)
         j = tl.program_id(1)
@@ -156,38 +162,40 @@ if HAVE_TRITON:
         ii = tl.arange(0, NP)
         base = rows[:, None] * NC + j * C
         ssq = tl.zeros([BM, BC], dtype=tl.float32)
-        for c0 in range(0, C, BC):
-            cc = c0 + tl.arange(0, BC)
-            m2 = rmask[:, None] & (cc[None, :] < C)
-            x = tl.load(h_ptr + base + cc[None, :], mask=m2, other=0.0).to(tl.float32)
-            ssq += x * x
+        for c0 in range(0, C, STEP):
+            for offset in tl.static_range(0, STEP, BC):
+                cc = c0 + offset + tl.arange(0, BC)
+                m2 = rmask[:, None] & (cc[None, :] < C)
+                x = tl.load(h_ptr + base + cc[None, :], mask=m2, other=0.0).to(tl.float32)
+                ssq += x * x
         rstd = tl.rsqrt(tl.sum(ssq, axis=1) / C + eps)
         tl.store(rstd_ptr + rows * N + j, rstd, mask=rmask)
         z0 = tl.zeros([BM, BC], dtype=tl.float32)
         z1 = tl.zeros([BM, BC], dtype=tl.float32)
         z2 = tl.zeros([BM, BC], dtype=tl.float32)
         z3 = tl.zeros([BM, BC], dtype=tl.float32)
-        for c0 in range(0, C, BC):
-            cc = c0 + tl.arange(0, BC)
-            cmask = cc < C
-            m2 = rmask[:, None] & cmask[None, :]
-            x = tl.load(h_ptr + base + cc[None, :], mask=m2, other=0.0)
-            gam = tl.load(gamma_ptr + j * C + cc, mask=cmask, other=0.0).to(tl.float32)
-            if ZERO_CENTERED:
-                gam = gam + 1.0
-            xn = x.to(tl.float32) * rstd[:, None] * gam[None, :]
-            tl.store(xnb_ptr + base + cc[None, :], xn.to(xnb_ptr.dtype.element_ty), mask=m2)
-            if HAS_GATE:
-                if ROUND_TF32:
-                    xn = _tf32(xn)
-                col = j * C + cc
-                z0 += xn * _gr_load_wi_col(wi_ptr, 0, col, cmask, NC, ROUND_TF32)[None, :]
-                if N > 1:
-                    z1 += xn * _gr_load_wi_col(wi_ptr, 1, col, cmask, NC, ROUND_TF32)[None, :]
-                if N > 2:
-                    z2 += xn * _gr_load_wi_col(wi_ptr, 2, col, cmask, NC, ROUND_TF32)[None, :]
-                if N > 3:
-                    z3 += xn * _gr_load_wi_col(wi_ptr, 3, col, cmask, NC, ROUND_TF32)[None, :]
+        for c0 in range(0, C, STEP):
+            for offset in tl.static_range(0, STEP, BC):
+                cc = c0 + offset + tl.arange(0, BC)
+                cmask = cc < C
+                m2 = rmask[:, None] & cmask[None, :]
+                x = tl.load(h_ptr + base + cc[None, :], mask=m2, other=0.0)
+                gam = tl.load(gamma_ptr + j * C + cc, mask=cmask, other=0.0).to(tl.float32)
+                if ZERO_CENTERED:
+                    gam = gam + 1.0
+                xn = x.to(tl.float32) * rstd[:, None] * gam[None, :]
+                tl.store(xnb_ptr + base + cc[None, :], xn.to(xnb_ptr.dtype.element_ty), mask=m2)
+                if HAS_GATE:
+                    if ROUND_TF32:
+                        xn = _tf32(xn)
+                    col = j * C + cc
+                    z0 += xn * _gr_load_wi_col(wi_ptr, 0, col, cmask, NC, ROUND_TF32)[None, :]
+                    if N > 1:
+                        z1 += xn * _gr_load_wi_col(wi_ptr, 1, col, cmask, NC, ROUND_TF32)[None, :]
+                    if N > 2:
+                        z2 += xn * _gr_load_wi_col(wi_ptr, 2, col, cmask, NC, ROUND_TF32)[None, :]
+                    if N > 3:
+                        z3 += xn * _gr_load_wi_col(wi_ptr, 3, col, cmask, NC, ROUND_TF32)[None, :]
         if HAS_GATE:
             zacc = tl.where(ii[None, :] == 0, tl.sum(z0, axis=1)[:, None], 0.0)
             zacc += tl.where(ii[None, :] == 1, tl.sum(z1, axis=1)[:, None], 0.0)
@@ -242,6 +250,12 @@ if HAVE_TRITON:
             )
 
     @triton.jit
+    def _gr_tile_load(ptr, mask, FULL_TILE: tl.constexpr):
+        if FULL_TILE:
+            return tl.load(ptr)
+        return tl.load(ptr, mask=mask, other=0.0)
+
+    @triton.jit
     def _gr_stream_tile(
         h_ptr,
         gamma_ptr,
@@ -255,20 +269,21 @@ if HAVE_TRITON:
         N: tl.constexpr,
         C: tl.constexpr,
         ZERO_CENTERED: tl.constexpr,
+        FULL_TILE: tl.constexpr,
         FAST_SIGMOID: tl.constexpr = False,
     ):
         """Stream j, channels cc: (G, x̂, g, rstd) as [BM, BC], [BM, BC], [BC], [BM]."""
         NC: tl.constexpr = N * C
         m2 = rmask[:, None] & cmask[None, :]
         off = rows[:, None] * NC + j * C + cc[None, :]
-        L = tl.load(l_ptr + off, mask=m2, other=0.0).to(tl.float32)
+        L = _gr_tile_load(l_ptr + off, m2, FULL_TILE).to(tl.float32)
         if FAST_SIGMOID:
             G = _fast_sigmoid(L)
         else:
             G = tl.sigmoid(L)
-        x = tl.load(h_ptr + off, mask=m2, other=0.0).to(tl.float32)
-        rstd = tl.load(rstd_ptr + rows * N + j, mask=rmask, other=0.0)
-        gam = tl.load(gamma_ptr + j * C + cc, mask=cmask, other=0.0).to(tl.float32)
+        x = _gr_tile_load(h_ptr + off, m2, FULL_TILE).to(tl.float32)
+        rstd = _gr_tile_load(rstd_ptr + rows * N + j, rmask, FULL_TILE)
+        gam = _gr_tile_load(gamma_ptr + j * C + cc, cmask, FULL_TILE).to(tl.float32)
         if ZERO_CENTERED:
             gam = gam + 1.0
         return G, x * rstd[:, None], gam, rstd
@@ -286,6 +301,7 @@ if HAVE_TRITON:
         ZERO_CENTERED: tl.constexpr,
         BM: tl.constexpr,
         BC: tl.constexpr,
+        FULL_TILE: tl.constexpr = False,
     ):
         """mixed[m, c] = mean_j sigmoid(L)[m, j, c] * x̃[m, j, c]."""
         rows = tl.program_id(0) * BM + tl.arange(0, BM)
@@ -295,13 +311,25 @@ if HAVE_TRITON:
         mixed = tl.zeros([BM, BC], dtype=tl.float32)
         for j in tl.static_range(N):
             G, xhat, gam, rstd = _gr_stream_tile(
-                h_ptr, gamma_ptr, rstd_ptr, l_ptr, rows, rmask, cc, cmask, j, N, C, ZERO_CENTERED
+                h_ptr,
+                gamma_ptr,
+                rstd_ptr,
+                l_ptr,
+                rows,
+                rmask,
+                cc,
+                cmask,
+                j,
+                N,
+                C,
+                ZERO_CENTERED,
+                FULL_TILE,
             )
             mixed += G * xhat * gam[None, :]
         tl.store(
             mixed_ptr + rows[:, None] * C + cc[None, :],
             (mixed / N).to(mixed_ptr.dtype.element_ty),
-            mask=rmask[:, None] & cmask[None, :],
+            mask=None if FULL_TILE else rmask[:, None] & cmask[None, :],
         )
 
     @triton.jit
@@ -320,6 +348,8 @@ if HAVE_TRITON:
         ZERO_CENTERED: tl.constexpr,
         BM: tl.constexpr,
         BC: tl.constexpr,
+        FULL_TILE: tl.constexpr = False,
+        xnb_ptr=None,
     ):
         """dL = dmixed x̃ / n * G (1 - G); per-tile partial S_A[m, j] = sum_c (dmixed G / n) x̃."""
         NC: tl.constexpr = N * C
@@ -329,7 +359,7 @@ if HAVE_TRITON:
         cc = pid_c * BC + tl.arange(0, BC)
         cmask = cc < C
         m2 = rmask[:, None] & cmask[None, :]
-        dmn = tl.load(dmixed_ptr + rows[:, None] * C + cc[None, :], mask=m2, other=0.0)
+        dmn = _gr_tile_load(dmixed_ptr + rows[:, None] * C + cc[None, :], m2, FULL_TILE)
         dmn = dmn.to(tl.float32) / N
         jj = tl.arange(0, NP)
         sa = tl.zeros([BM, NP], dtype=tl.float32)
@@ -347,18 +377,30 @@ if HAVE_TRITON:
                 N,
                 C,
                 ZERO_CENTERED,
-                True,
+                FULL_TILE,
+                FAST_SIGMOID=True,
             )
             xn = xhat * gam[None, :]
+            if xnb_ptr is not None:
+                # Use the same FP32 normalization and BF16 rounding as the down projection.
+                tl.store(
+                    xnb_ptr + rows[:, None] * NC + j * C + cc[None, :],
+                    xn.to(xnb_ptr.dtype.element_ty),
+                    mask=None if FULL_TILE else m2,
+                )
             dl = dmn * xn * G * (1.0 - G)
             tl.store(
                 dl_ptr + rows[:, None] * NC + j * C + cc[None, :],
                 dl.to(dl_ptr.dtype.element_ty),
-                mask=m2,
+                mask=None if FULL_TILE else m2,
             )
             sj = tl.sum(dmn * G * xn, axis=1)
             sa += tl.where(jj[None, :] == j, sj[:, None], 0.0)
-        tl.store(sa_ptr + (pid_c * M + rows[:, None]) * NP + jj[None, :], sa, mask=rmask[:, None])
+        tl.store(
+            sa_ptr + (pid_c * M + rows[:, None]) * NP + jj[None, :],
+            sa,
+            mask=None if FULL_TILE else rmask[:, None],
+        )
 
     @triton.jit
     def _gr_bwd_small_kernel(
@@ -444,6 +486,7 @@ if HAVE_TRITON:
         ROUND_TF32: tl.constexpr,
         BM: tl.constexpr,
         BC: tl.constexpr,
+        FULL_TILE: tl.constexpr = False,
     ):
         """dx̃ = B + dmixed G / n + dz @ W_inject -> dh through the grouped RMS norm.
 
@@ -455,20 +498,20 @@ if HAVE_TRITON:
         NC: tl.constexpr = N * C
         INV_N: tl.constexpr = 1.0 / N
         INV_C: tl.constexpr = 1.0 / C
-        cc = tl.program_id(0) * BC + tl.arange(0, BC)
-        j = tl.program_id(1)
+        # Order the stream axis first so adjacent programs can reuse dmixed.
+        j = tl.program_id(0)
+        cc = tl.program_id(1) * BC + tl.arange(0, BC)
         sp = tl.program_id(2)
-        jj = tl.arange(0, NP)
         cmask = cc < C
         col = j * C + cc
-        gam = tl.load(gamma_ptr + col, mask=cmask, other=0.0).to(tl.float32)
+        gam = _gr_tile_load(gamma_ptr + col, cmask, FULL_TILE).to(tl.float32)
         if ZERO_CENTERED:
             gam = gam + 1.0
         if HAS_GATE:
-            w0 = _gr_load_wi_col(wi_ptr, 0, col, cmask, NC, ROUND_TF32)
-            w1 = _gr_load_wi_col(wi_ptr, 1 % N, col, cmask, NC, ROUND_TF32)
-            w2 = _gr_load_wi_col(wi_ptr, 2 % N, col, cmask, NC, ROUND_TF32)
-            w3 = _gr_load_wi_col(wi_ptr, 3 % N, col, cmask, NC, ROUND_TF32)
+            w0 = _gr_load_wi_col(wi_ptr, 0, col, cmask, NC, ROUND_TF32, FULL_TILE)
+            w1 = _gr_load_wi_col(wi_ptr, 1 % N, col, cmask, NC, ROUND_TF32, FULL_TILE)
+            w2 = _gr_load_wi_col(wi_ptr, 2 % N, col, cmask, NC, ROUND_TF32, FULL_TILE)
+            w3 = _gr_load_wi_col(wi_ptr, 3 % N, col, cmask, NC, ROUND_TF32, FULL_TILE)
         a_gam = tl.zeros([BM, BC], dtype=tl.float32)
         a0 = tl.zeros([BM, BC], dtype=tl.float32)
         a1 = tl.zeros([BM, BC], dtype=tl.float32)
@@ -480,58 +523,85 @@ if HAVE_TRITON:
             rmask = (rows < M) & (rows < row0 + ROWS_PER_SPLIT)
             m2 = rmask[:, None] & cmask[None, :]
             off = rows[:, None] * NC + col[None, :]
-            G = _fast_sigmoid(tl.load(l_ptr + off, mask=m2, other=0.0).to(tl.float32))
-            x = tl.load(h_ptr + off, mask=m2, other=0.0).to(tl.float32)
-            rstd = tl.load(rstd_ptr + rows * N + j, mask=rmask, other=0.0)
+            G = _fast_sigmoid(_gr_tile_load(l_ptr + off, m2, FULL_TILE).to(tl.float32))
+            x = _gr_tile_load(h_ptr + off, m2, FULL_TILE).to(tl.float32)
+            rstd = _gr_tile_load(rstd_ptr + rows * N + j, rmask, FULL_TILE)
             xhat = x * rstd[:, None]
-            dmn = tl.load(dmixed_ptr + rows[:, None] * C + cc[None, :], mask=m2, other=0.0)
-            dxn = tl.load(b_ptr + off, mask=m2, other=0.0).to(tl.float32)
+            dmn = _gr_tile_load(dmixed_ptr + rows[:, None] * C + cc[None, :], m2, FULL_TILE)
+            dxn = _gr_tile_load(b_ptr + off, m2, FULL_TILE).to(tl.float32)
             dxn += dmn.to(tl.float32) * G * INV_N
             if HAS_GATE:
                 xg = xhat * gam[None, :]
                 if ROUND_TF32:
                     xg = _tf32(xg)
-                dzt = tl.load(
-                    dz_ptr + rows[:, None] * NP + jj[None, :], mask=rmask[:, None], other=0.0
-                )
-                if ROUND_TF32:
-                    dzt = _tf32(dzt)
-                dz0 = tl.sum(tl.where(jj[None, :] == 0, dzt, 0.0), axis=1)
+                dz0 = _gr_load_dz_col(dz_ptr, 0, rows, rmask, NP, ROUND_TF32, FULL_TILE)
                 dxn += dz0[:, None] * w0[None, :]
                 a0 += dz0[:, None] * xg
                 if N > 1:
-                    dz1 = tl.sum(tl.where(jj[None, :] == 1, dzt, 0.0), axis=1)
+                    dz1 = _gr_load_dz_col(dz_ptr, 1, rows, rmask, NP, ROUND_TF32, FULL_TILE)
                     dxn += dz1[:, None] * w1[None, :]
                     a1 += dz1[:, None] * xg
                 if N > 2:
-                    dz2 = tl.sum(tl.where(jj[None, :] == 2, dzt, 0.0), axis=1)
+                    dz2 = _gr_load_dz_col(dz_ptr, 2, rows, rmask, NP, ROUND_TF32, FULL_TILE)
                     dxn += dz2[:, None] * w2[None, :]
                     a2 += dz2[:, None] * xg
                 if N > 3:
-                    dz3 = tl.sum(tl.where(jj[None, :] == 3, dzt, 0.0), axis=1)
+                    dz3 = _gr_load_dz_col(dz_ptr, 3, rows, rmask, NP, ROUND_TF32, FULL_TILE)
                     dxn += dz3[:, None] * w3[None, :]
                     a3 += dz3[:, None] * xg
-            s = tl.load(s_ptr + rows * NP + j, mask=rmask, other=0.0) * INV_C
+            s = _gr_tile_load(s_ptr + rows * NP + j, rmask, FULL_TILE) * INV_C
             dh = rstd[:, None] * (dxn * gam[None, :] - xhat * s[:, None])
             if HAS_GO:
-                dh += tl.load(go_ptr + off, mask=m2, other=0.0).to(tl.float32)
-            tl.store(dh_ptr + off, dh.to(dh_ptr.dtype.element_ty), mask=m2)
+                dh += _gr_tile_load(go_ptr + off, m2, FULL_TILE).to(tl.float32)
+            tl.store(dh_ptr + off, dh.to(dh_ptr.dtype.element_ty), mask=None if FULL_TILE else m2)
+            # Keep the select on full tiles to preserve the FP32 contraction order.
             a_gam += tl.where(m2, dxn * xhat, 0.0)
-        tl.store(dgam_part_ptr + sp * NC + col, tl.sum(a_gam, axis=0), mask=cmask)
+        store_mask = None if FULL_TILE else cmask
+        tl.store(dgam_part_ptr + sp * NC + col, tl.sum(a_gam, axis=0), mask=store_mask)
         if HAS_GATE:
-            tl.store(dwi_part_ptr + (sp * N + 0) * NC + col, tl.sum(a0, axis=0), mask=cmask)
+            tl.store(dwi_part_ptr + (sp * N + 0) * NC + col, tl.sum(a0, axis=0), mask=store_mask)
             if N > 1:
-                tl.store(dwi_part_ptr + (sp * N + 1) * NC + col, tl.sum(a1, axis=0), mask=cmask)
+                tl.store(
+                    dwi_part_ptr + (sp * N + 1) * NC + col, tl.sum(a1, axis=0), mask=store_mask
+                )
             if N > 2:
-                tl.store(dwi_part_ptr + (sp * N + 2) * NC + col, tl.sum(a2, axis=0), mask=cmask)
+                tl.store(
+                    dwi_part_ptr + (sp * N + 2) * NC + col, tl.sum(a2, axis=0), mask=store_mask
+                )
             if N > 3:
-                tl.store(dwi_part_ptr + (sp * N + 3) * NC + col, tl.sum(a3, axis=0), mask=cmask)
+                tl.store(
+                    dwi_part_ptr + (sp * N + 3) * NC + col, tl.sum(a3, axis=0), mask=store_mask
+                )
+
+    @triton.jit
+    def _gr_load_dz_col(
+        dz_ptr,
+        i: tl.constexpr,
+        rows,
+        rmask,
+        NP: tl.constexpr,
+        ROUND_TF32: tl.constexpr,
+        FULL_TILE: tl.constexpr,
+    ):
+        if ROUND_TF32:
+            # Keep the original vector reduction for TF32. Loading individual
+            # rounded columns can change FP32 residual-gradient rounding.
+            jj = tl.arange(0, NP)
+            dz = tl.load(dz_ptr + rows[:, None] * NP + jj[None, :], mask=rmask[:, None], other=0.0)
+            return tl.sum(tl.where(jj[None, :] == i, _tf32(dz), 0.0), axis=1)
+        return _gr_tile_load(dz_ptr + rows * NP + i, rmask, FULL_TILE)
 
     @triton.jit
     def _gr_load_wi_col(
-        wi_ptr, i: tl.constexpr, col, cmask, NC: tl.constexpr, ROUND_TF32: tl.constexpr
+        wi_ptr,
+        i: tl.constexpr,
+        col,
+        cmask,
+        NC: tl.constexpr,
+        ROUND_TF32: tl.constexpr,
+        FULL_TILE: tl.constexpr = False,
     ):
-        w = tl.load(wi_ptr + i * NC + col, mask=cmask, other=0.0).to(tl.float32)
+        w = _gr_tile_load(wi_ptr + i * NC + col, cmask, FULL_TILE).to(tl.float32)
         if ROUND_TF32:
             w = _tf32(w)
         return w
@@ -694,6 +764,7 @@ def _launch_gates_fwd(h2, gamma, wd, wi, eps, n, C, zero_centered):
         ROUND_TF32=_round_tf32(),
         BM=_NORM_BM,
         BC=_NORM_BC,
+        UNROLL=C % _NORM_BC == 0 and C <= _MAX_UNROLLED_TILES * _NORM_BC,
         num_warps=_NORM_WARPS,
     )
     # Per-stream partials of the down projection, fp32 out: [n, M, C] @ [n, C, R].
@@ -803,8 +874,13 @@ class _GatedResidualGatesFn(torch.autograd.Function):
             ZERO_CENTERED=zero_centered,
             BM=_MIX_BM,
             BC=_MIX_BC,
+            FULL_TILE=M % _MIX_BM == 0 and C % _MIX_BC == 0,
             num_warps=_MIX_WARPS,
         )
+        # Backward mix already forms xhat * gamma in FP32. Round it to BF16 there
+        # for the weight gradient instead of keeping a second activation alive.
+        if h2.dtype == wd.dtype == torch.bfloat16:
+            xnb = None
         ctx.save_for_backward(h2, gamma, wd, wu, wi, rstd, xnb, p, z, down, u, logits)
         ctx.has_gate = wi is not None
         ctx.link = link
@@ -835,6 +911,9 @@ class _GatedResidualGatesFn(torch.autograd.Function):
 
         dl = torch.empty(M, nC, device=dev, dtype=wu.dtype)
         sa = torch.empty(nct, M, NP, device=dev, dtype=torch.float32)
+        rebuild = xnb is None
+        if rebuild:
+            xnb = wd.new_empty((M, nC))
         _gr_bwd_mix_kernel[grid](
             h2,
             gamma,
@@ -850,7 +929,9 @@ class _GatedResidualGatesFn(torch.autograd.Function):
             ZERO_CENTERED=zc,
             BM=_BMIX_BM,
             BC=_BMIX_BC,
+            FULL_TILE=M % _BMIX_BM == 0 and C % _BMIX_BC == 0,
             num_warps=_BMIX_WARPS,
+            xnb_ptr=xnb if rebuild else None,
         )
         du = torch.mm(dl, wu)  # [M, R]
         fuse = [False] * 4
@@ -909,7 +990,11 @@ class _GatedResidualGatesFn(torch.autograd.Function):
         dwi_part = (
             torch.empty(splits, n, nC, device=dev, dtype=torch.float32) if has_gate else dgam_part
         )
-        _gr_bwd_norm_kernel[(triton.cdiv(C, _BNORM_BC), n, splits)](
+        # Every split, including the last one, must contain complete row tiles.
+        full_tiles = (
+            M % rows_per_split == 0 and rows_per_split % _BNORM_BM == 0 and C % _BNORM_BC == 0
+        )
+        _gr_bwd_norm_kernel[(n, triton.cdiv(C, _BNORM_BC), splits)](
             h2,
             gamma,
             rstd,
@@ -932,6 +1017,7 @@ class _GatedResidualGatesFn(torch.autograd.Function):
             HAS_GATE=has_gate,
             HAS_GO=go is not None,
             ROUND_TF32=_round_tf32(),
+            FULL_TILE=full_tiles,
             BM=_BNORM_BM,
             BC=_BNORM_BC,
             num_warps=_BNORM_WARPS,

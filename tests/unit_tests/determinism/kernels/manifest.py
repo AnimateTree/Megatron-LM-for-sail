@@ -1288,7 +1288,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "keeps the torch.compile path. Both are replayed forward and backward, at kernel "
         "level and through GatedResidualModule, including the residual gradient the "
         "write-back hands to the gates' backward and, with gradient-accumulation fusion, "
-        "the parameter gradients accumulated into main_grad.",
+        "the parameter gradients accumulated into main_grad. The BF16 projection input rebuilt in "
+        "backward is compared with the forward GEMM input on full and partial tiles.",
     ),
     KernelEntry(
         name="muon_param_remainder_update",
