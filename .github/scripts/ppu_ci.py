@@ -443,7 +443,7 @@ def case_results(
     case: dict, directory: Path, identity: dict | None = None, require_timing: bool = False
 ) -> dict:
     outcomes, errors, collected, selected = {}, [], set(), set()
-    durations, phase_timings = {}, []
+    durations, phase_timings, incomplete_failures = {}, [], []
     elapsed = 0.0
     for iteration in range(1, case["repeat"] + 1):
         for phase in ("prod", "experimental"):
@@ -452,15 +452,8 @@ def case_results(
                 filename = f"{phase}-{iteration}-rank-{rank}.json"
                 try:
                     report = json.loads((directory / filename).read_text())
-                    if (
-                        report["rank"] != rank
-                        or report["complete"] is not True
-                        or report["collection_errors"]
-                        or report.get("execution_errors")
-                    ):
-                        raise ValueError(
-                            "Collection or fixture error, incomplete execution, or rank mismatch"
-                        )
+                    if report["rank"] != rank:
+                        raise ValueError("Report rank mismatch")
                     if report["exitstatus"] not in (0, 1, 5):
                         raise ValueError(f"Unexpected pytest exit status: {report['exitstatus']}")
                     if not isinstance(report["tests"], dict):
@@ -469,7 +462,8 @@ def case_results(
                         for key in ("target_sha", "control_sha"):
                             if report.get(key) != identity[key]:
                                 raise ValueError(f"Report {key} mismatch")
-                    if case.get("strict_selection") or "selected" in report:
+                    has_selection = case.get("strict_selection") or "selected" in report
+                    if has_selection:
                         if (
                             report["case_id"] != case["id"]
                             or report["phase"] != phase
@@ -484,6 +478,20 @@ def case_results(
                                 or len(values) != len(set(values))
                             ):
                                 raise ValueError(f"Report {key} is invalid or contains duplicates")
+                    if report["complete"] is not True:
+                        # A failed rank can terminate its peers before pytest finishes.
+                        # Preserve the failing test separately from the validated counts.
+                        if has_selection and identity:
+                            for node in set(report["selected"]) & set(report["collected"]):
+                                if report["tests"].get(node) == "failed" and (
+                                    not case.get("strict_selection")
+                                    or any(selector_matches(s, node) for s in case["args"])
+                                ):
+                                    incomplete_failures.append(f"{case['id']}/{filename}: {node}")
+                        raise ValueError("Incomplete rank report")
+                    if report["collection_errors"] or report.get("execution_errors"):
+                        raise ValueError("Collection or fixture error")
+                    if has_selection:
                         if set(report["selected"]) != set(report["tests"]) or not (
                             set(report["selected"]) <= set(report["collected"])
                         ):
@@ -567,6 +575,7 @@ def case_results(
                 errors.append(f"{case['id']}: All tests for selector were skipped: {selector}")
     return {
         "outcomes": outcomes,
+        "incomplete_failures": sorted(incomplete_failures),
         "errors": errors,
         "complete": not errors,
         "duration_seconds": elapsed,
@@ -616,7 +625,7 @@ def summarize(manifest: dict, directory: Path) -> dict:
     if manifest["config"].get("threshold_percent", threshold_percent) != threshold_percent:
         raise ValueError("Manifest gate does not match the test scope")
     counts = dict.fromkeys(OUTCOME_ORDER, 0)
-    errors, failures, groups = [], [], {}
+    errors, failures, incomplete_failures, groups = [], [], [], {}
     for case in manifest["unit"].values():
         result_dir = result_directory(manifest, directory, case["id"])
         result = case_results(
@@ -626,6 +635,7 @@ def summarize(manifest: dict, directory: Path) -> dict:
             require_timing=manifest.get("schema_version", 2) >= 3,
         )
         group_errors = result["errors"]
+        incomplete_failures.extend(result["incomplete_failures"])
         timing_path = result_dir / "timing.json"
         timing = (
             read_timing(timing_path, group_errors)
@@ -699,6 +709,7 @@ def summarize(manifest: dict, directory: Path) -> dict:
         "success": success,
         "errors": errors,
         "failed_tests": failures,
+        "incomplete_failures": incomplete_failures,
     }
 
 
@@ -710,6 +721,17 @@ def write_summary(result: dict, directory: Path) -> None:
         f"threshold {result['threshold_percent']}%; failed {result['failed']}, skipped {result['skipped']}; "
         f"result: {'PASS' if result['success'] else 'FAIL'}\n"
     )
+    if result["errors"]:
+        text = (
+            f"UT ({result['scope']}) failed with incomplete evidence. "
+            f"Counts from validated reports only: {result['passed']} passed, "
+            f"{result['failed']} failed, {result['skipped']} skipped.\n"
+        )
+        if result["incomplete_failures"]:
+            text += (
+                f"Failures in incomplete rank reports: {len(result['incomplete_failures'])}. "
+                "See incomplete_failures in summary.json for rank and test IDs.\n"
+            )
     if result["scope"] == "diagnostic":
         text += "Single-bucket diagnostic only; not a full-suite pass, a full baseline for quick, or a successful PR gate.\n"
     if result["identity"]:

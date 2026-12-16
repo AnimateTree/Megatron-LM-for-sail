@@ -545,6 +545,32 @@ def test_exclusion_report_integrity(tmp_path, capsys, mutation):
         assert nodes[0] in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("damage", ["partial", "wrong_sha", "wrong_rank", "unselected"])
+def test_incomplete_rank_failure_is_diagnostic_only(tmp_path, capsys, damage):
+    case = synthetic_case()
+    manifest = {"config": {"scope": "quick"}, "identity": IDENTITY, "unit": {case["id"]: case}}
+    directory = ci.result_directory(manifest, tmp_path, case["id"])
+    write_reports(directory, case, failed=1)
+    path = directory / "prod-1-rank-7.json"
+    report = json.loads(path.read_text())
+    node = report["selected"][0]
+    report.update(complete=False, tests={node: "failed"})
+    if damage == "wrong_sha":
+        report["target_sha"] = CONTROL_SHA
+    elif damage == "wrong_rank":
+        report["rank"] = 0
+    elif damage == "unselected":
+        report["selected"] = []
+    path.write_text(json.dumps(report))
+    result = ci.summarize(manifest, tmp_path)
+    assert not result["success"] and not result["baseline_complete"]
+    assert result["failed"] == 0 and result["failed_tests"] == []
+    expected = [f"{case['id']}/{path.name}: {node}"] if damage == "partial" else []
+    assert result["incomplete_failures"] == expected
+    ci.write_summary(result, tmp_path)
+    assert "failed with incomplete evidence" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(
     "filename", ["build-timing.json", "suite-timing.json", "dev-pr-01/timing.json"]
 )
