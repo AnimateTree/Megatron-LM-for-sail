@@ -161,11 +161,6 @@ jobs:
         with:
           name: ${{ inputs.artifact_prefix }}ppu-plan
           path: .ppu-ci
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.control_sha }}
-          path: control
-          persist-credentials: false
       - name: Read-only NAS asset preflight (no PPU requested)
         env:
           PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
@@ -349,11 +344,6 @@ jobs:
       PPU_IMAGE: ${{ needs.runtime-environment.outputs.runtime_image_digest }}
       MAX_JOBS: '16'
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.control_sha }}
-          path: control
-          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: ${{ inputs.artifact_prefix }}ppu-plan
@@ -365,7 +355,7 @@ jobs:
       - name: Revalidate the PR before staging or requesting PPU
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -I control/.github/scripts/ppu_pr_authorize.py guard
+        run: python3 -I .ppu-ci/control/ppu_pr_authorize.py guard
       - name: Verify and stage the runtime bundle on NAS
         env:
           PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
@@ -376,7 +366,7 @@ jobs:
           set -euo pipefail
           python3 -I .ppu-ci/control/ppu_ci_paths.py run
           export_dir="$RUNNER_TEMP/ppu-runtime-export"
-          python3 -I control/.github/scripts/ppu_ci_container.py verify-image \
+          python3 -I .ppu-ci/control/ppu_ci_container.py verify-image \
             --artifact "$export_dir" --archive "$export_dir/environment.tar.gz" \
             --digest '${{ needs.runtime-environment.outputs.environment_digest }}' \
             --control-sha '${{ inputs.control_sha }}' --target-sha '${{ inputs.target_sha }}' \
