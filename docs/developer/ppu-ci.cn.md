@@ -10,7 +10,8 @@ runner/NAS 接线、M890 golden 和结果汇总；不在适配层重新实现模
 ```mermaid
 flowchart TD
     S[已有同步流程：发布成功] --> A[cicd-ppu：准入与固定 SHA]
-    P[main/dev push、PR、merge queue] --> A
+    P[main/dev push、merge queue] --> A
+    I[有写权限的用户在 PR 评论 /ci 和当前 head SHA] --> A
     A --> Q{文档或纯 CI 编排 PR？}
     Q -->|是| X[豁免设备测试]
     Q -->|否| C[ppu-execute：读取 recipe，生成计划]
@@ -25,7 +26,7 @@ flowchart TD
 
 - 同步沿用现有 main 候选 PR / dev 直接发布机制。发布后通过 `sync_request`
   调用 `cicd-ppu.yml`，无需依赖 `GITHUB_TOKEN` push 再触发 Actions。
-- 普通 push、同步和无标签 PR：UT quick、FT L0、运行一次、每 case 30 分钟训练预算。
+- 普通 push、同步和已获授权的无标签 PR：UT quick、FT L0、运行一次、每 case 30 分钟训练预算。
   `Run tests` 选择轻量观察，`Run functional tests` 扩大数值测试到 L1。
 - 文档和纯编排 PR 豁免设备；镜像、依赖、执行脚本、recipe、golden 和模型代码仍需测试。
   自动 combined 路径先 UT 后 FT，共用 runtime bundle；任一失败则组合失败。
@@ -37,13 +38,26 @@ flowchart TD
 `ppu_policy.py` 集中维护规则；`ppu_pr_authorize.py` 读取 GitHub 状态、固定 head/base/merge SHA，
 并在排队后复查，防止旧提交的结果用于新提交。
 
-`main` 和 `dev` 需要各自保留 `ppu-pr-request.yml`。它通过 `pull_request` 发出通知，
-不检出代码，也不申请令牌权限。`main` 上的 `cicd-ppu.yml` 通过 `workflow_run`
-接收通知，只处理 GitHub 关联的本仓库 PR，并通过 API 复查分支、提交、草稿状态和标签。
-控制代码来自默认分支，不读取通知工作流的产物。外部 fork、合并冲突或通知缺失时，
-维护者可在审查代码并解决冲突后按下节手动验证。
+## PR 评论触发
 
-## 重跑与手动验证 PR
+在本仓库待评审的 PR 下单独发一行顶层评论，将示例替换成当前 head 的完整 SHA。
+
+```text
+/ci 0123456789abcdef0123456789abcdef01234567
+```
+
+也支持 `/ci https://github.com/flytiger-eco/Megatron-LM-for-sail/commit/<40 位 SHA>`。
+评论者须具有 write、maintain 或 admin 权限。新提交需要新指令。编辑评论、更新代码、
+更改标签和转为待评审都不会自动启动 PR 的 PPU 测试。先设置范围标签再发指令。
+草稿和外部 fork 不运行设备测试。分支诊断入口不再接收 PR 编号。
+
+默认分支的 `cicd-ppu.yml` 处理新建的 `issue_comment`，复核评论、用户权限及当前 head。
+main 使用自己的控制代码，dev 请求交给 `cicd-ppu.yml@dev` 再次校验。
+只有确认合并提交的父提交依次为当前 base 和 head 后，才会测试合并结果并向 head 写状态。
+上线顺序为先部署 dev 的可复用工作流，再部署 main 的评论入口和同步转交。
+回滚时先恢复 main 的调用方，再撤回 dev 接收端。
+
+## 重跑 PR
 
 PPU Build、UT 和 FT 的 cluster-task 总额度为 7140 分钟（119 小时），
 包含资源排队、启动和执行；外层自托管 job 为 7200 分钟（5 天），为准备和收尾留出 1 小时余量。
@@ -59,16 +73,7 @@ GitHub API 校验和结果上传失败；放宽超时不延长凭据有效期，
 重跑者需要仓库写权限；旧任务不能覆盖更新的任务，PR head 已变化时应运行当前 PR。
 如果部分重跑发现 base 或测试范围已变化，使用 **Re-run all jobs** 重新生成计划。
 
-需要新运行时，在 Actions → CICD Megatron-LM (PPU) → Run workflow 中选择 `main`，
-只填写 `pr_number`，其余保持默认。CI 自动读取当前 head/base SHA；
-`pr_sha` 和 `pr_base_sha` 为可选成对输入，用于固定首次请求的版本。
-
-```bash
-gh workflow run cicd-ppu.yml --repo flytiger-eco/Megatron-LM-for-sail --ref main -f pr_number=123
-```
-
-GitHub 重跑会继续使用原运行的 workflow 版本。修复合并前创建的旧运行，需要用上述入口新建一次。
-Golden 采集重跑保留原选定的源码 SHA；审核产物时以来源记录为准。
+旧工作流的重跑沿用原版本。切换入口后，请用当前 head 的新评论发起验证。
 
 ## 维护入口
 
@@ -101,7 +106,10 @@ Bundle 将源码和编译产物还原到 `/opt/ppu-ci-source`，将 Python 环�
 `/opt/ppu-ci-venv`，与 cluster-task 工作区 `/opt/megatron-lm` 分开。
 依赖由 uv 读取被测提交的 `pyproject.toml` 和 `uv.lock`，叠加
 `.github/docker/ppu-dependencies.toml` 中的 PPU 固定版本、ABI 约束和 CI 工具后锁定并安装。
-普通依赖沿用社区声明；PyPI 包通过 Flytiger 下载代理获取，保留 uv 的锁文件哈希校验。
+生成临时项目时，只保留基础依赖、PPU 配置选择的 extras 和依赖组，以及它们引用的组。
+未选中的推理、文档等组件不参与统一解算。已选依赖仍沿用各分支的社区声明，
+与 SDK 约束冲突时构建会明确失败。不要用旧缓存冒充新环境的验证结果。
+PyPI 包通过 Flytiger 下载代理获取，保留 uv 的锁文件哈希校验。
 依赖缓存包含上游锁文件和适配配置，测试前由 uv 检查安装版本与适配锁文件是否一致。
 依赖安装与源码编译在 CPU 构建阶段完成，设备 worker 内不现场安装。
 准备阶段检查依赖和 UT tokenizer 缓存；各 UT bucket 验证共享运行环境、数据交付及设备可见性后运行。

@@ -86,7 +86,7 @@ jobs:
       actions: read
       statuses: write
       packages: write
-    uses: ./.github/workflows/cicd-ppu.yml
+    uses: flytiger-eco/Megatron-LM-for-sail/.github/workflows/cicd-ppu.yml@dev
     with:
       artifact_prefix: sync-dev-
       sync_request: ${{ needs.dev.outputs.sync_request }}

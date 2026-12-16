@@ -24,9 +24,8 @@ on:
   push:
     branches: [main, dev]
     tags: ['v*']
-  workflow_run:
-    workflows: [PPU PR request]
-    types: [completed]
+  issue_comment:
+    types: [created]
   merge_group:
     types: [checks_requested]
     branches: [main, dev]
@@ -82,18 +81,6 @@ on:
         description: Exact bucket for non-PR manual DEV/full diagnostics only; leave empty to preserve the original scope
         type: string
         default: ''
-      pr_number:
-        description: PR number to test; current head and base are resolved automatically
-        type: string
-        default: ''
-      pr_sha:
-        description: Optional full PR head SHA; provide both SHAs to pin the initial request
-        type: string
-        default: ''
-      pr_base_sha:
-        description: Optional full target branch SHA; leave both SHAs empty for the current PR
-        type: string
-        default: ''
       build:
         description: Build artifacts (disabling also skips UT)
         type: boolean
@@ -113,26 +100,25 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ppu-build-${{ inputs.artifact_prefix }}${{ (github.event_name == 'workflow_run' && format('preflight-{0}', github.run_id)) || (github.event_name == 'workflow_dispatch' && (inputs.pr_number != '' || inputs.pr_sha != '' || inputs.pr_base_sha != '') && format('preflight-{0}', github.run_id)) || (startsWith(github.ref, 'refs/tags/v') && format('release-{0}', github.ref)) || (github.event_name == 'workflow_dispatch' && format('full-{0}', github.run_id)) || format('daily-{0}', github.ref) }}
+  group: ppu-build-${{ inputs.artifact_prefix }}${{ (github.event_name == 'issue_comment' && format('preflight-{0}', github.run_id)) || (startsWith(github.ref, 'refs/tags/v') && format('release-{0}', github.ref)) || (github.event_name == 'workflow_dispatch' && format('full-{0}', github.run_id)) || format('daily-{0}', github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/v') || github.event_name == 'merge_group' }}
 jobs:
   authorize:
     if: >-
       vars.PPU_CI_ENABLED == 'true' &&
+      github.repository == 'flytiger-eco/Megatron-LM-for-sail' &&
       (contains(fromJSON('["refs/heads/main","refs/heads/dev"]'), github.ref) ||
        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
        (github.event_name == 'merge_group' && contains(fromJSON('["refs/heads/main","refs/heads/dev"]'), github.event.merge_group.base_ref))) &&
-      (github.event_name != 'workflow_run' ||
-       (github.event.workflow_run.event == 'pull_request' &&
-        github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.path == '.github/workflows/ppu-pr-request.yml' &&
-        github.event.workflow_run.head_repository.full_name == github.repository &&
-        startsWith(github.event.workflow_run.display_title, 'PPU PR ')))
+      (github.event_name != 'issue_comment' ||
+       (github.event.action == 'created' && github.event.issue.pull_request &&
+        startsWith(github.event.comment.body, '/ci ')))
     runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: read
     outputs:
+      request_base: ${{ steps.route.outputs.base }}
       allowed: ${{ steps.authorize.outputs.allowed }}
       target_sha: ${{ steps.authorize.outputs.target_sha }}
       control_sha: ${{ steps.authorize.outputs.control_sha }}
@@ -146,8 +132,17 @@ jobs:
           ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.workflow_sha }}
           path: control
           persist-credentials: false
+      - name: Check the command, permission and current PR before routing
+        id: route
+        if: github.event_name == 'issue_comment'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PPU_CONTROL_SHA: ${{ github.workflow_sha }}
+          PPU_WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: python3 -I control/.github/scripts/ppu_pr_authorize.py route
       - name: Resolve admission, test scope and source SHA
         id: authorize
+        if: steps.route.outputs.base != 'dev'
         env:
           GH_TOKEN: ${{ github.token }}
           PPU_INPUTS: ${{ toJSON(inputs) }}
@@ -161,6 +156,7 @@ jobs:
           cp control/.github/scripts/{ppu_pr_authorize.py,ppu_policy.py,ppu_ci_paths.py,ppu_ci_export.py} .ppu-ci/control/
       - name: Export checked public evidence
         id: public-authorize-140
+        if: steps.authorize.outcome == 'success'
         env:
           EXPORT_SOURCE: .ppu-ci/
         run: python3 -I control/.github/scripts/ppu_ci_export.py --source "$EXPORT_SOURCE" --destination .ppu-public/authorize-140 --kind evidence
@@ -173,9 +169,25 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
+  dev-request:
+    needs: authorize
+    if: github.event_name == 'issue_comment' && needs.authorize.outputs.request_base == 'dev'
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+      statuses: write
+      packages: write
+    uses: flytiger-eco/Megatron-LM-for-sail/.github/workflows/cicd-ppu.yml@dev
+    secrets:
+      PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+      PPU_CPU_RUN_ROOT: ${{ secrets.PPU_CPU_RUN_ROOT }}
+      PPU_POD_RUN_ROOT: ${{ secrets.PPU_POD_RUN_ROOT }}
+      PPU_CPU_ASSETS_ROOT: ${{ secrets.PPU_CPU_ASSETS_ROOT }}
+      PPU_POD_ASSETS_ROOT: ${{ secrets.PPU_POD_ASSETS_ROOT }}
   pr-pending:
     needs: authorize
-    if: needs.authorize.outputs.pr_number != '0' && needs.authorize.outputs.decision != 'ignore'
+    if: needs.authorize.outputs.request_base != 'dev' && needs.authorize.outputs.pr_number != '0' && needs.authorize.outputs.decision != 'ignore'
     runs-on: ubuntu-latest
     permissions:
       contents: read

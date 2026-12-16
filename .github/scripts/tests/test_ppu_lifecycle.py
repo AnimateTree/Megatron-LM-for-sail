@@ -26,6 +26,8 @@ class FakeGitHub:
             self.writes.append(copy.deepcopy(payload))
             self.statuses.insert(0, copy.deepcopy(payload))
             return payload
+        if path == "issues/comments/456":
+            return copy.deepcopy(self.comment)
         if path == "pulls/7":
             return copy.deepcopy(self.pull)
         if path.startswith("pulls/7/files?"):

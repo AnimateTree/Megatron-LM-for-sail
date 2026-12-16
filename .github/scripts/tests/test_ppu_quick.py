@@ -761,7 +761,7 @@ def test_workflow_trust_and_resource_boundaries():
     events = build.get("on", build.get(True))
     assert set(events) == {
         "push",
-        "workflow_run",
+        "issue_comment",
         "workflow_dispatch",
         "merge_group",
         "workflow_call",
@@ -770,11 +770,21 @@ def test_workflow_trust_and_resource_boundaries():
     assert auth.BRANCH == BRANCH == "refs/heads/main"
     assert events["push"]["branches"] == ["main", "dev"]
     assert events["merge_group"]["branches"] == ["main", "dev"]
-    request = yaml.safe_load((ROOT / ".github/workflows/ppu-pr-request.yml").read_text())
-    assert events["workflow_run"] == {"workflows": [request["name"]], "types": ["completed"]}
-    assert request["permissions"] == {}
-    assert request.get("on", request.get(True))["pull_request"]["branches"] == ["main", "dev"]
-    assert all("uses" not in step for step in request["jobs"]["notify"]["steps"])
+    assert not (ROOT / ".github/workflows/ppu-pr-request.yml").exists()
+    assert not {"pr_number", "pr_sha", "pr_base_sha"} & events["workflow_dispatch"]["inputs"].keys()
+    assert "github.event.issue.pull_request" in build["jobs"]["authorize"]["if"]
+    assert "startsWith(github.event.comment.body, '/ci ')" in build["jobs"]["authorize"]["if"]
+    assert events["issue_comment"] == {"types": ["created"]}
+    jobs = build["jobs"]
+    sync = yaml.safe_load((ROOT / ".github/workflows/copilot-upstream-sync.yml").read_text())["jobs"]
+    steps = {step["id"]: step for step in jobs["authorize"]["steps"] if "id" in step}
+    assert "steps.route.outputs.base != 'dev'" in steps["authorize"]["if"]
+    assert "request_base != 'dev'" in jobs["pr-pending"]["if"]
+    assert "request_base == 'dev'" in jobs["dev-request"]["if"]
+    assert jobs["dev-request"]["uses"] == sync["test-dev"]["uses"]
+    assert sync["test-dev"]["with"]["artifact_prefix"] == "sync-dev-"
+    assert sync["test-main"]["uses"] == "./.github/workflows/cicd-ppu.yml"
+    assert jobs["dev-request"]["secrets"] == sync["test-dev"]["secrets"]
     authorize_if = build["jobs"]["authorize"]["if"]
     for ref in auth.policy.REFS:
         assert ref in authorize_if
@@ -802,7 +812,9 @@ def test_workflow_trust_and_resource_boundaries():
     assert "GH_TOKEN" not in execute["jobs"]["build"].get("env", {})
     for workflow in (build, execute, ut):
         for job in workflow["jobs"].values():
-            if job.get("permissions", {}).get("statuses") == "write":
+            if job is build["jobs"]["dev-request"]:
+                assert job["uses"] == f"{REPOSITORY}/.github/workflows/cicd-ppu.yml@dev"
+            elif job.get("permissions", {}).get("statuses") == "write":
                 assert job["runs-on"] == "ubuntu-latest"
             for step in job.get("steps", []):
                 if step.get("uses") == "actions/checkout@v4":
@@ -818,7 +830,7 @@ def test_workflow_trust_and_resource_boundaries():
     assert "release-{0}" in build["concurrency"]["group"]
     assert "full-{0}" in build["concurrency"]["group"]
     assert "workflow_dispatch" not in build["concurrency"]["cancel-in-progress"]
-    assert "workflow_run" not in build["concurrency"]["cancel-in-progress"]
+    assert "issue_comment" not in build["concurrency"]["cancel-in-progress"]
 
 
 TOOL_STUB = r'''

@@ -58,7 +58,7 @@ def positive(value: object, name: str, maximum: int = 10000) -> int:
 
 def select_config(event: dict, event_name: str, inputs: dict) -> dict:
     if event_name not in {
-        "workflow_run", "pull_request_target", "push", "workflow_dispatch", "merge_group"
+        "issue_comment", "pull_request_target", "push", "workflow_dispatch", "merge_group"
     }:
         raise ValueError(f"Unsupported trigger event: {event_name}")
     config = {"build": inputs.get("build", True), "unit_test": inputs.get("unit_test", True)}
@@ -91,7 +91,7 @@ def select_config(event: dict, event_name: str, inputs: dict) -> dict:
             raise ValueError("The merge queue base must be main")
         scope, family, trigger = "full", "nvidia-dev", "merge_group"
         config.update(build=True, unit_test=True, repeat=1)
-    if event_name in ("workflow_run", "pull_request_target"):
+    if event_name in ("issue_comment", "pull_request_target"):
         scope, family, trigger = "auto", "nvidia-dev", "pr"
         config.update(build=True, unit_test=True, repeat=1)
     if event_name == "pull_request_target":
