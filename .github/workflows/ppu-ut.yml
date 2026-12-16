@@ -81,11 +81,6 @@ jobs:
       max-parallel: 1
       matrix: ${{ fromJSON(inputs.matrix) }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.control_sha }}
-          path: control
-          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: ${{ inputs.artifact_prefix }}ppu-plan
@@ -93,7 +88,7 @@ jobs:
       - name: Revalidate the PR before requesting PPU for this bucket
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -I control/.github/scripts/ppu_pr_authorize.py guard
+        run: python3 -I .ppu-ci/control/ppu_pr_authorize.py guard
       - name: Validate trusted runtime directories
         env:
           PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
@@ -104,7 +99,7 @@ jobs:
         env:
           PPU_CPU_RUN_ROOT: ${{ secrets.PPU_CPU_RUN_ROOT }}
         run: >-
-          python3 -I control/.github/scripts/ppu_ci_container.py verify-image
+          python3 -I .ppu-ci/control/ppu_ci_container.py verify-image
           --artifact "$PPU_CPU_RUN_ROOT/${{ inputs.artifact_prefix }}${{ github.run_id }}-${{ inputs.bundle_attempt }}/build"
           --digest '${{ inputs.environment_digest }}'
           --control-sha '${{ inputs.control_sha }}' --target-sha '${{ inputs.target_sha }}'
@@ -176,11 +171,6 @@ jobs:
         username: ${{ github.actor }}
         password: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.control_sha }}
-          path: control
-          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: ${{ inputs.artifact_prefix }}ppu-plan

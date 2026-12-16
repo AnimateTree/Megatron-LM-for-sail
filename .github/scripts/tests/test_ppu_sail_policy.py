@@ -194,6 +194,25 @@ def test_manual_dispatch_rejects_other_refs(ref):
         auth.authorize({}, {}, context(ref=ref), FakeGitHub())
 
 
+@pytest.mark.parametrize("workflow,job", [
+    ("ppu-execute", "functional-assets"), ("ppu-execute", "build"),
+    ("ppu-ut", "test"), ("ppu-ut", "result"),
+    ("ppu-functional", "test"), ("ppu-functional", "result"),
+])
+def test_device_and_result_jobs_use_only_the_trusted_plan(workflow, job):
+    path = ROOT / ".github/workflows" / f"{workflow}.yml"
+    steps = yaml.safe_load(path.read_text())["jobs"][job]["steps"]
+    assert not any(step.get("uses", "").startswith("actions/checkout") for step in steps)
+    assert steps[0]["uses"] == "actions/download-artifact@v4"
+    assert steps[0]["with"]["name"] == "${{ inputs.artifact_prefix }}ppu-plan"
+    assert steps[0]["with"]["path"] == ".ppu-ci"
+    scripts = "\n".join(step.get("run", "") for step in steps)
+    assert "control/.github/scripts/" not in scripts
+    if job in ("test", "build"):
+        assert ".ppu-ci/control/ppu_pr_authorize.py guard" in scripts
+        assert ".ppu-ci/control/ppu_ci_container.py verify-image" in scripts
+
+
 def test_combined_functional_job_requires_successful_unit_tests():
     workflow = yaml.safe_load((ROOT / ".github/workflows/ppu-execute.yml").read_text())
     condition = workflow["jobs"]["functional-tests"]["if"]
