@@ -81,7 +81,7 @@ path.write_text(patched)
 patches = {'fla-l2norm': hashlib.sha256(patched.encode()).hexdigest()}
 
 distribution = md.distribution('transformer-engine')
-if distribution.version != '2.16+v0.1.0.ppu2.2.0':
+if distribution.version != '2.18.0+v0.2.0.ppu2.2.0':
     raise RuntimeError('Transformer Engine version does not match the PPU constraint')
 path = Path(distribution.locate_file(
     'transformer_engine/pytorch/attention/dot_product_attention/context_parallel.py'
@@ -89,12 +89,14 @@ path = Path(distribution.locate_file(
 if not path.is_relative_to(Path(sys.prefix).resolve()):
     raise RuntimeError('TE patch target is outside the build environment')
 source = path.read_text()
-original = '''            dq[cu_seqlens_q_padded[-1] :].fill_(0)
-            dk[cu_seqlens_kv_padded[-1] :].fill_(0)
-            dv[cu_seqlens_kv_padded[-1] :].fill_(0)'''
-replacement = '''            _ppu_zero_cp_padding(dq, cu_seqlens_q_padded)
-            _ppu_zero_cp_padding(dk, cu_seqlens_kv_padded)
-            _ppu_zero_cp_padding(dv, cu_seqlens_kv_padded)'''
+# TE 2.18 handles its own graph capture. Keep slice bounds on device in the
+# fallback too, since external CUDA graph capture does not set TE's flag.
+original = '''                dq[cu_seqlens_q_padded[-1] :].fill_(0)
+                dk[cu_seqlens_kv_padded[-1] :].fill_(0)
+                dv[cu_seqlens_kv_padded[-1] :].fill_(0)'''
+replacement = '''                _ppu_zero_cp_padding(dq, cu_seqlens_q_padded)
+                _ppu_zero_cp_padding(dk, cu_seqlens_kv_padded)
+                _ppu_zero_cp_padding(dv, cu_seqlens_kv_padded)'''
 if source.count(original) != 1 or '_ppu_zero_cp_padding' in source:
     raise RuntimeError('TE CP patch target is not unique or the source has changed')
 patched = source.replace(original, replacement) + '''
