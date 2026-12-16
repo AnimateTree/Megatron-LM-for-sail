@@ -20,6 +20,7 @@ def request_event(github):
     return {
         "action": "completed",
         "workflow_run": {
+            "id": 456,
             "event": "pull_request",
             "path": ".github/workflows/ppu-pr-request.yml",
             "conclusion": "success",
@@ -210,6 +211,7 @@ def test_dev_status_is_bound_to_merge_and_current_pr(monkeypatch, change):
     result = auth.authorize_dev(event, {}, ctx, api=github)
     assert result["allowed"] and result["target_sha"] == github.pull["merge_commit_sha"]
     assert result["control_sha"] == result["base_sha"] != ctx["caller_sha"]
+    assert result["caller_sha"] == ctx["caller_sha"] and result["notification_run_id"] == 456
     assert auth.publish_status(result, "pending", result["reason"], github) == "published"
     assert github.writes[0]["context"] == "PPU dev PR Quick"
     assert auth.execution_guard(result, github)
@@ -221,7 +223,11 @@ def test_dev_status_is_bound_to_merge_and_current_pr(monkeypatch, change):
         github.base_ref_sha = "f" * 40
     elif change == "draft":
         github.pull["draft"] = True
-        assert auth.authorize_dev(event, {}, ctx, api=github)["decision"] == "draft"
+        draft = auth.authorize_dev(event, {}, ctx, api=github)
+        assert draft["decision"] == "draft" and not draft["target_sha"]
+        summary = auth.preflight_summary(draft, {})
+        assert "| target_sha | `—` |" in summary
+        assert f"| caller_sha | `{ctx['caller_sha']}` |" in summary
     else:
         assert auth.publish_status(result, "success", "passed", github) == "published"
         return
@@ -273,6 +279,67 @@ def sync_fixture(branch):
         raise AssertionError(path)
 
     return request, ctx, api, state
+
+
+def test_dev_sync_and_direct_push_plan_the_same_checks(tmp_path, monkeypatch):
+    request, caller, api, _ = sync_fixture("dev")
+    caller["event_name"] = "schedule"
+    published = request["target_sha"]
+    direct = dict(context("push", auth.DEV_REF), sha=published)
+    plans = []
+    for ctx, handoff in ((caller, request), (direct, None)):
+        result = auth.authorize_dev({}, {}, dev_context(ctx, published), handoff, api)
+        assert result["functional_policy"] == auth.policy.event_policy("push")
+        assert result["target_sha"] == result["control_sha"] == published
+        directory = tmp_path / ctx["event_name"]
+        directory.mkdir()
+        (directory / "authorization.json").write_text(json.dumps(result))
+        event = directory / "event.json"
+        event.write_text(json.dumps({"ref": ctx["ref"]}))
+        monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+        monkeypatch.setenv("GITHUB_EVENT_NAME", ctx["event_name"])
+        monkeypatch.setenv("GITHUB_REF", ctx["ref"])
+        monkeypatch.setenv("GITHUB_OUTPUT", str(directory / "outputs"))
+        inputs = {"sync_request": json.dumps(handoff), "artifact_prefix": "sync-dev-"} if handoff else {}
+        monkeypatch.setenv("PPU_INPUTS", json.dumps(inputs))
+        monkeypatch.setenv("PPU_DEFAULTS", '{"build":"no","unit_test":"no","repeat":0}')
+        monkeypatch.setattr(sys, "argv", ["ppu_ci.py", "configure", "--output", str(directory)])
+        ci.main()
+        plan = json.loads((directory / "manifest.json").read_text())
+        assert plan["config"]["build"] and plan["config"]["unit_test"]
+        assert plan["config"]["trigger_kind"] == "push"
+        assert plan["config"]["scope"] == "quick" and plan["config"]["threshold_percent"] == 100
+        plans.append((plan["config"], plan["unit"]))
+    assert plans[0] == plans[1]
+
+
+def test_sync_invalidation_uses_publication_instead_of_main_caller(tmp_path, monkeypatch):
+    request, caller, api, _ = sync_fixture("dev")
+    ctx = dev_context(caller, request["target_sha"])
+    publication = auth.authorize_dev({}, {}, ctx, request, api)
+    (tmp_path / "authorization.json").write_text(json.dumps(publication))
+    for key in ("repository", "ref", "sha", "run_id", "run_attempt"):
+        monkeypatch.setenv("GITHUB_" + key.upper(), ctx[key])
+    github = FakeGitHub()
+    github.pull["base"]["ref"] = "dev"
+    github.base_ref_sha = request["target_sha"]
+    github.statuses = [
+        {"context": name, "state": "success", "target_url": auth.run_url("122")}
+        for name in ("PPU PR Quick", auth.STATUS_CONTEXT)
+    ]
+    monkeypatch.setattr(auth, "github_api", github)
+    monkeypatch.setattr(
+        sys, "argv", ["ppu_pr_authorize.py", "invalidate-base", "--output", str(tmp_path)]
+    )
+    auth.main()
+    assert len(github.writes) == 1
+    status = github.writes[0]
+    assert status["context"] == "PPU dev PR Quick" and status["state"] == "pending"
+    assert status["description"].endswith("base=" + request["target_sha"])
+    assert "git/ref/heads/main" not in github.calls
+    assert "pulls?state=open&base=dev&per_page=100&page=1" in github.calls
+    auth.main()
+    assert len(github.writes) == 1
 
 
 @pytest.mark.parametrize("branch", ["main", "dev"])

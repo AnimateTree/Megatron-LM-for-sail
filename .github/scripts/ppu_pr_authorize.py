@@ -316,6 +316,8 @@ def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=ti
         pr_number=int(number),
         pr_head_sha=requested_sha,
         base_sha=requested_base,
+        # Only resolve_pr can assign a verified merge commit to a PR.
+        target_sha="",
         head_repository=pr["head"]["repo"]["full_name"],
         test_kind="combined",
         labels=labels,
@@ -498,6 +500,9 @@ def authorize_dev(event: dict, inputs: dict, context: dict, sync_request=None, a
         control, api, DEV_REF
     ):
         raise StaleSnapshot("Dev control changed; start a fresh run")
+    result["caller_sha"] = context["caller_sha"]
+    if name == "workflow_run":
+        result["notification_run_id"] = event["workflow_run"].get("id")
     return result
 
 
@@ -782,6 +787,8 @@ def preflight_summary(result: dict, inputs: dict) -> str:
             "test_kind",
             "base_ref",
             "pr_number",
+            "notification_run_id",
+            "caller_sha",
             "control_sha",
             "target_sha",
             "pr_head_sha",
