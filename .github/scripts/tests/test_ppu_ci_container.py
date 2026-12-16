@@ -35,6 +35,15 @@ PUBLISHED = container.GHCR_IMAGE + '@sha256:' + 'e' * 64
 ARCHIVE_BYTES = b'fixture runtime archive'
 
 
+def test_uv_failure_reports_stage_without_echoing_private_details():
+    stderr = (
+        'No solution found when resolving dependencies for split (private-index)\n'
+        "subprocess.CalledProcessError: Command ['uv', 'lock'] returned non-zero exit status 1."
+    )
+    assert container.failure_markers('', stderr) == 'dependency-conflict,uv-lock'
+    assert container.failure_markers("CalledProcessError: Command ['uv', 'sync']", '') == 'uv-sync'
+
+
 def runtime_export(root, *, control=CONTROL, target=TARGET):
     root.mkdir(exist_ok=True)
     for name in (

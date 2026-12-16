@@ -184,7 +184,12 @@ def failure_markers(stdout, stderr):
             'package-unavailable',
             r'no matching distribution found|could not find a version that satisfies',
         ),
-        ('dependency-conflict', r'resolutionimpossible|conflicting dependencies'),
+        (
+            'dependency-conflict',
+            r'resolutionimpossible|conflicting dependencies|no solution found when resolving',
+        ),
+        ('uv-lock', r"calledprocesserror: command \['uv', 'lock'"),
+        ('uv-sync', r"calledprocesserror: command \['uv', 'sync'"),
         ('tls-verification', r'certificate_verify_failed|certificate verify failed|x509:'),
         (
             'name-resolution',
