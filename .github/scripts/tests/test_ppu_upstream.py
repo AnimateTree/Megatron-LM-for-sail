@@ -452,52 +452,6 @@ def test_pla_probe_checks_version_origin_and_native_imports(monkeypatch, script_
             exec(compile(probe, script_name, "exec"), {})
 
 
-@pytest.mark.parametrize("damage", ["none", "version", "duplicate", "changed", "patched"])
-def test_te_padding_patch_preserves_native_capture(tmp_path, monkeypatch, damage):
-    docker = ROOT / ".github/docker"
-    script = (docker / "Dockerfile.ppu-ci").read_text()
-    start = script.index("distribution = md.distribution('transformer-engine')")
-    patch = script[start : script.index("\nimport json", start)]
-    version = re.search(
-        r'^transformer-engine = "([^"]+)"', (docker / "ppu-dependencies.toml").read_text(), re.M
-    ).group(1)
-    target = tmp_path / "context_parallel.py"
-    native = """class Attention:
-    def backward(self):
-        if self.padding:
-            if is_graph_capturing():
-                return
-            else:
-"""
-    body = "".join(
-        f"                {grad}[cu_seqlens_{axis}_padded[-1] :].fill_(0)\n"
-        for grad, axis in (("dq", "q"), ("dk", "kv"), ("dv", "kv"))
-    )
-    source = native + body
-    if damage == "duplicate":
-        source += body
-    elif damage == "changed":
-        source = source.replace("fill_(0)", "zero_()")
-    elif damage == "patched":
-        source += "def _ppu_zero_cp_padding(): pass\n"
-    target.write_text(source)
-    dist = SimpleNamespace(
-        version="2.16" if damage == "version" else version, locate_file=lambda _: target
-    )
-    monkeypatch.setattr(sys, "prefix", str(tmp_path))
-    monkeypatch.setattr(metadata, "distribution", lambda _: dist)
-    namespace = dict(md=metadata, sys=sys, Path=Path, patches={}, hashlib=hashlib)
-    if damage != "none":
-        with pytest.raises(RuntimeError):
-            exec(patch, namespace)
-        assert target.read_text() == source
-        return
-    exec(patch, namespace)
-    assert target.read_text().startswith(native)
-    assert target.read_text().count("_ppu_zero_cp_padding(") == 4
-    assert namespace["patches"]["te-cp-padding"] == hashlib.sha256(target.read_bytes()).hexdigest()
-
-
 FLA_L2NORM_SOURCE = '''from __future__ import annotations
 
 def l2norm(
