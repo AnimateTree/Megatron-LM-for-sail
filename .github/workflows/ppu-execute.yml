@@ -196,7 +196,7 @@ jobs:
     if: >-
       always() && !cancelled() && needs.configure.result == 'success' &&
       needs.configure.outputs.build == 'true' &&
-      (needs.configure.outputs.test_kind != 'functional' || needs.functional-assets.result == 'success')
+      (needs.configure.outputs.test_kind == 'unit' || needs.functional-assets.result == 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -286,6 +286,7 @@ jobs:
           jq -r '
             "base_ref=\(.base_ref)", "pr_number=\(.pr_number)",
             "write_baseline=\(.pr_number == 0
+              and (.base_ref == "refs/heads/dev" or .base_ref == "refs/heads/main")
               and (.event_name == "push" or .event_name == "workflow_dispatch")
               and (.sync_request == null or .sync_request.source_ref == .sync_request.target_branch))"
           ' .ppu-ci/authorization.json >> "$GITHUB_OUTPUT"

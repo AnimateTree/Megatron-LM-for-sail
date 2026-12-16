@@ -152,6 +152,19 @@ def combined_output(tmp_path, trigger="push", labels=(), **changes):
     return output
 
 
+def test_candidate_combines_numeric_l0_and_requires_assets(tmp_path):
+    output = combined_output(
+        tmp_path, event_name="workflow_dispatch", base_ref=auth.policy.VALIDATION_REF
+    )
+    plan = functional.combine(ROOT, ROOT, output)
+    assert plan["config"]["scope"] == "L0"
+    assert len(plan["functional"]) == 3
+    assert all(not case["observation"] for case in plan["functional"].values())
+    assert "needs.configure.outputs.test_kind == 'unit' || needs.functional-assets.result == 'success'" in (
+        WORKFLOWS / "ppu-execute.yml"
+    ).read_text()
+
+
 @pytest.mark.parametrize("trigger", ["pull_request_target", "workflow_run"])
 def test_combine_attaches_verified_functional_plan(tmp_path, monkeypatch, trigger):
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "outputs"))

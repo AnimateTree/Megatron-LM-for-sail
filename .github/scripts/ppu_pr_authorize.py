@@ -173,6 +173,33 @@ def pr_from_request(event: dict, context: dict, api) -> dict:
     return {"number": number, "pull_request": pr}
 
 
+def validate_candidate(inputs, context, api):
+    """Require a successful hosted CPU run for exactly the requested branch tip."""
+    sha = full_sha(inputs.get("validation_sha", ""))
+    if (
+        context["repository"] != "flytiger-eco/Megatron-LM-for-sail"
+        or context["event_name"] != "workflow_dispatch"
+        or context["ref"] != policy.VALIDATION_REF
+        or context["sha"] != sha
+        or context["control_sha"] != sha
+        or inputs.get("test_kind", "unit") != "unit"
+        or inputs.get("scope") != "quick"
+        or inputs.get("suite_family", "nvidia-dev") != "nvidia-dev"
+        or any(inputs.get(key) for key in ("unit_bucket", "pr_number", "pr_sha", "pr_base_sha"))
+        or any(str(inputs.get(key, True)).lower() != "true" for key in ("build", "unit_test"))
+        or str(inputs.get("repeat", 1)) != "1"
+    ):
+        raise ValueError("Candidate requires a pinned non-PR Quick and L0 dispatch")
+    if api("git/ref/heads/feat/dev-ppu-ci")["object"]["sha"] != sha:
+        raise StaleSnapshot("The candidate branch advanced")
+    runs = api(
+        "actions/workflows/ppu-control-tests.yml/runs?event=workflow_dispatch"
+        f"&branch=feat%2Fdev-ppu-ci&head_sha={sha}&per_page=1"
+    )["workflow_runs"]
+    if not runs or runs[0]["head_sha"] != sha or runs[0]["conclusion"] != "success":
+        raise ValueError("Hosted CPU checks must pass for the selected candidate SHA")
+
+
 def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=time.sleep) -> dict:
     repository = context["repository"]
     if context.get("artifact_prefix"):
@@ -186,7 +213,10 @@ def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=ti
         if automatic_pr
         else event.get("merge_group", {}).get("base_ref", ref)
     )
-    if not (event_name == "push" and ref.startswith("refs/tags/v")):
+    candidate = ref == policy.VALIDATION_REF or bool(inputs.get("validation_sha"))
+    if candidate:
+        validate_candidate(inputs, context, api)
+    elif not (event_name == "push" and ref.startswith("refs/tags/v")):
         policy.trusted_ref(base_ref)
     test_kind = policy.validate_route(event_name, ref, inputs)
     functional_config = policy.functional_request(inputs) if test_kind == "functional" else {}
@@ -222,6 +252,9 @@ def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=ti
             raise ValueError("Authorization must originate from the trusted workflow branch")
         for actor in {context["actor"], context["triggering_actor"]}:
             require_maintainer(actor, api)
+        if candidate:
+            result.update(test_kind="combined", labels=[], functional_policy=policy.event_policy("push"))
+            return result
         if capture_ref := functional_config.get("golden_capture_ref"):
             capture_sha = functional_config["golden_capture_sha"]
             current_main = current_base_sha(api)
@@ -643,6 +676,13 @@ def execution_guard(authorization: dict, api=github_api) -> bool:
     if not authorization.get("allowed"):
         return False
     if not authorization["pr_number"]:
+        if authorization.get("base_ref") == policy.VALIDATION_REF:
+            return (
+                authorization["event_name"] == "workflow_dispatch"
+                and authorization["test_kind"] == "combined"
+                and authorization["control_sha"] == authorization["target_sha"]
+                == api("git/ref/heads/feat/dev-ppu-ci")["object"]["sha"]
+            )
         if capture_sha := authorization.get("golden_capture_sha"):
             return (
                 authorization["test_kind"] == "functional"

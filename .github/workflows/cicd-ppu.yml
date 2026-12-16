@@ -32,6 +32,10 @@ on:
     branches: [main, dev]
   workflow_dispatch:
     inputs:
+      validation_sha:
+        description: Full feat/dev-ppu-ci HEAD for manual Quick and L0 validation only
+        type: string
+        default: ''
       test_kind:
         description: Unit tests or functional asset/regression checks
         type: choice
@@ -120,6 +124,8 @@ jobs:
     if: >-
       vars.PPU_CI_ENABLED == 'true' &&
       (contains(fromJSON('["refs/heads/main","refs/heads/dev"]'), github.ref) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feat/dev-ppu-ci' &&
+        github.repository == 'flytiger-eco/Megatron-LM-for-sail' && inputs.validation_sha == github.sha) ||
        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
        (github.event_name == 'merge_group' && contains(fromJSON('["refs/heads/main","refs/heads/dev"]'), github.event.merge_group.base_ref))) &&
       (github.event_name != 'workflow_run' ||
@@ -132,6 +138,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      actions: read
     outputs:
       allowed: ${{ steps.authorize.outputs.allowed }}
       target_sha: ${{ steps.authorize.outputs.target_sha }}
@@ -264,8 +271,8 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/flytiger-eco/Megatron-LM-for-sail
             org.opencontainers.image.revision=${{ needs.authorize.outputs.control_sha }}
-          cache-from: type=gha,scope=ppu-control
-          cache-to: type=gha,scope=ppu-control,mode=max
+          cache-from: type=gha,scope=ppu-control-${{ inputs.validation_sha && 'candidate' || 'dev' }}
+          cache-to: type=gha,scope=ppu-control-${{ inputs.validation_sha && 'candidate' || 'dev' }},mode=max
   execute:
     needs: [authorize, pr-pending, control-environment]
     if: >-

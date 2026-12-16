@@ -14,6 +14,56 @@ from test_ppu_quick import ROOT, auth, ci, context
 BRANCHES = ("main", "dev")
 
 
+@pytest.mark.parametrize(
+    "mutation",
+    ["valid", "push", "pr", "stale", "untrusted", "cpu", "source", "ref", "scope", "capture"],
+)
+def test_candidate_is_manual_pinned_and_separate_from_production(mutation):
+    ctx = context(ref=auth.policy.VALIDATION_REF)
+    sha = ctx["sha"]
+    inputs = {"scope": "quick", "validation_sha": sha}
+    github = FakeGitHub()
+    github.base_ref_sha = sha
+
+    def api(path):
+        if path.startswith("actions/workflows/ppu-control-tests.yml/runs?"):
+            assert f"head_sha={sha}" in path
+            conclusion = "failure" if mutation == "cpu" else "success"
+            return {"workflow_runs": [{"head_sha": sha, "conclusion": conclusion}]}
+        return github(path)
+
+    if mutation == "push":
+        ctx["event_name"] = "push"
+    elif mutation == "pr":
+        inputs["pr_number"] = "7"
+    elif mutation == "stale":
+        github.base_ref_sha = "a" * 40
+    elif mutation == "untrusted":
+        github.permission = "read"
+    elif mutation == "source":
+        ctx["control_sha"] = "c" * 40
+    elif mutation == "ref":
+        ctx = context(ref="refs/heads/dev")
+    elif mutation == "scope":
+        inputs["scope"] = "full"
+    elif mutation == "capture":
+        inputs["functional_capture_ref"] = "dev"
+    if mutation != "valid":
+        with pytest.raises(ValueError):
+            auth.authorize({}, inputs, ctx, api)
+        return
+    result = auth.authorize({}, inputs, ctx, api)
+    assert result["target_sha"] == result["control_sha"] == sha
+    assert result["pr_number"] == 0 and result["test_kind"] == "combined"
+    assert result["functional_policy"] == auth.policy.event_policy("push")
+    config = ci.select_config({"ref": ctx["ref"]}, ctx["event_name"], inputs)
+    assert config["scope"] == "quick" and config["threshold_percent"] == 100
+    assert auth.execution_guard(result, api)
+    github.base_ref_sha = "a" * 40
+    assert not auth.execution_guard(result, api)
+    assert not github.writes
+
+
 def request_event(github):
     pr = github.pull
     pr["head"]["ref"] = "feature"

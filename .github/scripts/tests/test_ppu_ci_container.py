@@ -640,6 +640,7 @@ def test_registry_cache_action_selects_donors_and_isolates_pr_writes(
         ('merge_group', 0, None, 'false'),
         ('push', 0, 'sync/upstream-main/' + 'a' * 40, 'false'),
         ('push', 0, 'dev', 'true'),
+        ('workflow_dispatch', 0, 'feat/dev-ppu-ci', 'false'),
     ],
 )
 def test_cache_scope_distinguishes_published_branches_from_candidates(
@@ -649,9 +650,9 @@ def test_cache_scope_distinguishes_published_branches_from_candidates(
     step = next(
         s for s in workflow['jobs']['runtime-environment']['steps'] if s.get('id') == 'cache-scope'
     )
-    branch = 'dev' if sync_source == 'dev' else 'main'
+    branch = sync_source if sync_source in ('dev', 'feat/dev-ppu-ci') else 'main'
     authorization = {'event_name': event, 'pr_number': pr, 'base_ref': f'refs/heads/{branch}'}
-    if sync_source:
+    if sync_source and sync_source != 'feat/dev-ppu-ci':
         authorization['sync_request'] = {'source_ref': sync_source, 'target_branch': branch}
     (tmp_path / '.ppu-ci').mkdir()
     (tmp_path / '.ppu-ci/authorization.json').write_text(json.dumps(authorization))

@@ -103,8 +103,10 @@ def select_config(event: dict, event_name: str, inputs: dict) -> dict:
         ):
             config["build"] = False
     if event_name == "workflow_dispatch":
-        if ref not in policy.REFS:
-            raise ValueError("Manual dispatch is only allowed on main")
+        if ref not in policy.REFS and not (
+            ref == policy.VALIDATION_REF and inputs.get("validation_sha") and scope == "quick"
+        ):
+            raise ValueError("Unsupported manual dispatch ref")
         number, sha, base = (inputs.get(key, "") for key in ("pr_number", "pr_sha", "pr_base_sha"))
         if (sha or base) and not all((number, sha, base)):
             raise ValueError("Optional head/base SHAs must be provided together with the PR number")

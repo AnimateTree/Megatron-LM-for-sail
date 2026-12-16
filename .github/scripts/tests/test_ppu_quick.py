@@ -783,7 +783,10 @@ def test_workflow_trust_and_resource_boundaries():
     assert 'github.event.merge_group.base_ref)' in authorize_if
     assert "github.event_name == 'push'" in build["jobs"]["invalidate-base"]["if"]
     assert auth.policy.BRANCHES == ("main", "dev")
-    assert "github.event_name == 'workflow_dispatch'" not in authorize_if
+    assert "github.event_name == 'workflow_dispatch'" in authorize_if
+    assert "inputs.validation_sha == github.sha" in authorize_if
+    assert auth.policy.VALIDATION_REF in authorize_if
+    assert auth.policy.VALIDATION_REF not in auth.policy.REFS
     assert build["jobs"]["authorize"]["runs-on"] == "ubuntu-latest"
     control_ref = build["jobs"]["authorize"]["steps"][0]["with"]["ref"]
     assert build["jobs"]["control-environment"]["steps"][0]["with"]["ref"] == control_ref

@@ -7,6 +7,8 @@ MANUAL_RUN_PERMISSIONS = ("write", "maintain", "admin")
 
 BRANCHES = ("main", "dev")
 REFS = tuple(f"refs/heads/{branch}" for branch in BRANCHES)
+# Temporary manual validation for #116. Never include this ref in production REFS.
+VALIDATION_REF = "refs/heads/feat/dev-ppu-ci"
 
 
 def trusted_ref(ref: str) -> str:
