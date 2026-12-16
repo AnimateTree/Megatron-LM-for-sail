@@ -1,4 +1,7 @@
-# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -48,6 +51,31 @@ def test_invalid_buffer_reuse_is_rejected_before_ddp_setup(fp8_param_gather):
         setattr(ddp_config, name, value)
     with pytest.raises(error, match=match):
         DistributedDataParallel(model_config, ddp_config, TestModel(8, 8))
+
+
+@pytest.mark.parametrize("already_accumulated", [True, False])
+def test_ddp_overlap_with_none_grad(already_accumulated):
+    """DDP must distinguish a fused main_grad write from a missing gradient."""
+    weight = torch.nn.Parameter(torch.ones(4))
+    weight.main_grad = torch.full_like(weight, 3)
+    weight.grad_added_to_main_grad = already_accumulated
+    bucket = Mock()
+    ddp = SimpleNamespace(
+        ddp_config=DistributedDataParallelConfig(overlap_grad_reduce=True),
+        param_to_bucket_group={weight: bucket},
+        force_all_reduce=False,
+    )
+    hook = DistributedDataParallel._make_backward_post_hook(ddp, weight)
+
+    if already_accumulated:
+        hook()
+        bucket.register_grad_ready.assert_called_once_with(weight, False)
+    else:
+        with pytest.raises(AssertionError, match=r"param\.grad"):
+            hook()
+        bucket.register_grad_ready.assert_not_called()
+    testing.assert_close(weight.main_grad, torch.full_like(weight, 3))
+    assert weight.grad is None
 
 
 class TestDistributedDataParallel:
