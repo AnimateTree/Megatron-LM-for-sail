@@ -88,7 +88,7 @@ def select_config(event: dict, event_name: str, inputs: dict) -> dict:
             raise ValueError("Unsupported push ref")
     if event_name == "merge_group":
         if event["merge_group"]["base_ref"] not in policy.REFS:
-            raise ValueError("The merge queue base must be main")
+            raise ValueError("The merge queue base must be main or dev")
         scope, family, trigger = "full", "nvidia-dev", "merge_group"
         config.update(build=True, unit_test=True, repeat=1)
     if event_name in ("workflow_run", "pull_request_target"):
@@ -103,10 +103,8 @@ def select_config(event: dict, event_name: str, inputs: dict) -> dict:
         ):
             config["build"] = False
     if event_name == "workflow_dispatch":
-        if ref not in policy.REFS and not (
-            ref == policy.VALIDATION_REF and inputs.get("validation_sha") and scope == "quick"
-        ):
-            raise ValueError("Unsupported manual dispatch ref")
+        if ref not in policy.REFS:
+            raise ValueError("Manual dispatch is only allowed on main or dev")
         number, sha, base = (inputs.get(key, "") for key in ("pr_number", "pr_sha", "pr_base_sha"))
         if (sha or base) and not all((number, sha, base)):
             raise ValueError("Optional head/base SHAs must be provided together with the PR number")

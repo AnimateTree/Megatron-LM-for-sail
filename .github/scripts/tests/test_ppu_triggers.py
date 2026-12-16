@@ -152,10 +152,9 @@ def combined_output(tmp_path, trigger="push", labels=(), **changes):
     return output
 
 
-def test_candidate_combines_numeric_l0_and_requires_assets(tmp_path):
-    output = combined_output(
-        tmp_path, event_name="workflow_dispatch", base_ref=auth.policy.VALIDATION_REF
-    )
+@pytest.mark.parametrize("trigger", ["push", "workflow_run"])
+def test_dev_combines_numeric_l0_and_requires_assets(tmp_path, trigger):
+    output = combined_output(tmp_path, trigger, base_ref=auth.DEV_REF)
     plan = functional.combine(ROOT, ROOT, output)
     assert plan["config"]["scope"] == "L0"
     assert len(plan["functional"]) == 3

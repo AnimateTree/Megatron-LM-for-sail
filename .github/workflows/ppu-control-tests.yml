@@ -1,6 +1,8 @@
 name: PPU control tests
 on:
   workflow_dispatch:
+  push:
+    branches: [dev]
   pull_request:
     branches: [main, dev]
     paths:
@@ -29,6 +31,14 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Check workflow identity for dev admission
+        if: github.event_name != 'pull_request'
+        env:
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+          WORKFLOW_REF: ${{ job.workflow_ref }}
+        run: |
+          test "$WORKFLOW_SHA" = "$(git rev-parse HEAD)"
+          test "$WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/ppu-control-tests.yml@$GITHUB_REF"
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

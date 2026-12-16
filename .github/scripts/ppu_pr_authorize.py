@@ -11,7 +11,8 @@ import urllib.request
 from pathlib import Path
 
 BRANCH = "refs/heads/main"
-STATUS_CONTEXT = "PPU PR Quick"
+DEV_REF = "refs/heads/dev"
+STATUS_CONTEXT = "PPU dev PR Quick"
 
 
 _policy_spec = importlib.util.spec_from_file_location(
@@ -142,7 +143,7 @@ def pr_from_request(event: dict, context: dict, api) -> dict:
     if (
         context["ref"] != BRANCH
         or context["workflow_ref"] != f"{repo}/.github/workflows/cicd-ppu.yml@{BRANCH}"
-        or context["sha"] != context["control_sha"]
+        or context["sha"] != context.get("caller_sha", context["control_sha"])
         or event["action"] != "completed"
         or run["event"] != "pull_request"
         or run["path"] != ".github/workflows/ppu-pr-request.yml"
@@ -173,33 +174,6 @@ def pr_from_request(event: dict, context: dict, api) -> dict:
     return {"number": number, "pull_request": pr}
 
 
-def validate_candidate(inputs, context, api):
-    """Require a successful hosted CPU run for exactly the requested branch tip."""
-    sha = full_sha(inputs.get("validation_sha", ""))
-    if (
-        context["repository"] != "flytiger-eco/Megatron-LM-for-sail"
-        or context["event_name"] != "workflow_dispatch"
-        or context["ref"] != policy.VALIDATION_REF
-        or context["sha"] != sha
-        or context["control_sha"] != sha
-        or inputs.get("test_kind", "unit") != "unit"
-        or inputs.get("scope") != "quick"
-        or inputs.get("suite_family", "nvidia-dev") != "nvidia-dev"
-        or any(inputs.get(key) for key in ("unit_bucket", "pr_number", "pr_sha", "pr_base_sha"))
-        or any(str(inputs.get(key, True)).lower() != "true" for key in ("build", "unit_test"))
-        or str(inputs.get("repeat", 1)) != "1"
-    ):
-        raise ValueError("Candidate requires a pinned non-PR Quick and L0 dispatch")
-    if api("git/ref/heads/feat/dev-ppu-ci")["object"]["sha"] != sha:
-        raise StaleSnapshot("The candidate branch advanced")
-    runs = api(
-        "actions/workflows/ppu-control-tests.yml/runs?event=workflow_dispatch"
-        f"&branch=feat%2Fdev-ppu-ci&head_sha={sha}&per_page=1"
-    )["workflow_runs"]
-    if not runs or runs[0]["head_sha"] != sha or runs[0]["conclusion"] != "success":
-        raise ValueError("Hosted CPU checks must pass for the selected candidate SHA")
-
-
 def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=time.sleep) -> dict:
     repository = context["repository"]
     if context.get("artifact_prefix"):
@@ -213,10 +187,7 @@ def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=ti
         if automatic_pr
         else event.get("merge_group", {}).get("base_ref", ref)
     )
-    candidate = ref == policy.VALIDATION_REF or bool(inputs.get("validation_sha"))
-    if candidate:
-        validate_candidate(inputs, context, api)
-    elif not (event_name == "push" and ref.startswith("refs/tags/v")):
+    if not (event_name == "push" and ref.startswith("refs/tags/v")):
         policy.trusted_ref(base_ref)
     test_kind = policy.validate_route(event_name, ref, inputs)
     functional_config = policy.functional_request(inputs) if test_kind == "functional" else {}
@@ -252,9 +223,6 @@ def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=ti
             raise ValueError("Authorization must originate from the trusted workflow branch")
         for actor in {context["actor"], context["triggering_actor"]}:
             require_maintainer(actor, api)
-        if candidate:
-            result.update(test_kind="combined", labels=[], functional_policy=policy.event_policy("push"))
-            return result
         if capture_ref := functional_config.get("golden_capture_ref"):
             capture_sha = functional_config["golden_capture_sha"]
             current_main = current_base_sha(api)
@@ -450,7 +418,7 @@ def authorize_sync(request: dict, context: dict, api=github_api) -> dict:
         raise ValueError("Sync handoff requires the trusted main workflow")
     expected = f"{context['repository']}/.github/workflows/copilot-upstream-sync.yml@{ref}"
     if context["workflow_ref"] != expected or full_sha(context["sha"]) != full_sha(
-        context["control_sha"]
+        context.get("caller_sha", context["control_sha"])
     ):
         raise ValueError("Sync handoff did not originate in the trusted synchronization workflow")
     if set(request) != {"target_branch", "source_ref", "base_sha", "upstream_sha", "target_sha"}:
@@ -494,6 +462,43 @@ def authorize_sync(request: dict, context: dict, api=github_api) -> dict:
         "sync_request": request,
         "functional_policy": policy.event_policy("push"),
     }
+
+
+def authorize_dev(event: dict, inputs: dict, context: dict, sync_request=None, api=github_api) -> dict:
+    """Bind the main caller (if any), dev control and actual source independently."""
+    name = context["event_name"]
+    workflow = f"{context['repository']}/.github/workflows/cicd-ppu.yml@"
+    control = full_sha(context["control_sha"])
+    if full_sha(context["caller_sha"]) != full_sha(context["sha"]):
+        raise ValueError("Caller workflow SHA mismatch")
+    if name == "merge_group":
+        if event["merge_group"]["base_ref"] != DEV_REF or event["merge_group"]["base_sha"] != control:
+            raise ValueError("Merge queue must use its dev base as control")
+        expected = workflow + context["ref"]
+    else:
+        expected = workflow + DEV_REF
+    if context["job_workflow_ref"] != expected:
+        raise ValueError("Unexpected dev workflow ref")
+    if sync_request is not None:
+        if sync_request["target_branch"] != "dev" or sync_request["target_sha"] != control:
+            raise ValueError("Sync handoff must point to the published dev control")
+        result = authorize_sync(sync_request, context, api)
+    else:
+        if name in ("push", "workflow_dispatch"):
+            if context["ref"] != DEV_REF or context["sha"] != control:
+                raise ValueError("Direct dev runs require the dev control commit")
+        elif name not in ("workflow_run", "merge_group"):
+            raise ValueError("Unsupported dev trigger")
+        if name != "workflow_run" and context["workflow_ref"] != expected:
+            raise ValueError("Unexpected direct caller")
+        result = authorize(event, inputs, context, api)
+    if result["base_ref"] != DEV_REF:
+        raise ValueError("Only dev targets are accepted")
+    if (result["pr_number"] and result["base_sha"] != control) or not base_is_current(
+        control, api, DEV_REF
+    ):
+        raise StaleSnapshot("Dev control changed; start a fresh run")
+    return result
 
 
 def run_url(run_id: str) -> str:
@@ -676,13 +681,6 @@ def execution_guard(authorization: dict, api=github_api) -> bool:
     if not authorization.get("allowed"):
         return False
     if not authorization["pr_number"]:
-        if authorization.get("base_ref") == policy.VALIDATION_REF:
-            return (
-                authorization["event_name"] == "workflow_dispatch"
-                and authorization["test_kind"] == "combined"
-                and authorization["control_sha"] == authorization["target_sha"]
-                == api("git/ref/heads/feat/dev-ppu-ci")["object"]["sha"]
-            )
         if capture_sha := authorization.get("golden_capture_sha"):
             return (
                 authorization["test_kind"] == "functional"
@@ -693,9 +691,11 @@ def execution_guard(authorization: dict, api=github_api) -> bool:
                 and str(authorization["run_id"]) == os.environ.get("GITHUB_RUN_ID")
                 and str(authorization["run_attempt"]) == os.environ.get("GITHUB_RUN_ATTEMPT")
             )
-        return not authorization.get("sync_request") or sync_is_current(
-            authorization["sync_request"], api
-        )
+        if authorization.get("sync_request"):
+            return sync_is_current(authorization["sync_request"], api)
+        if authorization.get("base_ref") == DEV_REF:
+            return base_is_current(authorization["control_sha"], api, DEV_REF)
+        return True
     if (
         int(os.environ["GITHUB_RUN_ID"]) != int(authorization["run_id"])
         or int(os.environ["GITHUB_RUN_ATTEMPT"]) != authorization["run_attempt"]
@@ -819,7 +819,11 @@ def main() -> None:
     args = parser.parse_args()
     path = args.output / "authorization.json"
     if args.mode == "invalidate-base":
-        invalidate_base(full_sha(os.environ["GITHUB_SHA"]), github_api, os.environ["GITHUB_REF"])
+        # A sync caller's GITHUB_SHA and GITHUB_REF describe main, not the publication.
+        publication = resume_authorization(json.loads(path.read_text()))
+        if publication["event_name"] != "push" or publication["base_ref"] != DEV_REF:
+            raise ValueError("Expected a dev publication")
+        invalidate_base(full_sha(publication["target_sha"]), github_api, DEV_REF)
         return
     if args.mode == "guard":
         authorization = resume_authorization(json.loads(path.read_text()), github_api)
@@ -853,6 +857,8 @@ def main() -> None:
         "sha": "GITHUB_SHA",
         "control_sha": "PPU_CONTROL_SHA",
         "workflow_ref": "PPU_WORKFLOW_REF",
+        "job_workflow_ref": "PPU_JOB_WORKFLOW_REF",
+        "caller_sha": "PPU_CALLER_SHA",
         "actor": "GITHUB_ACTOR",
         "triggering_actor": "GITHUB_TRIGGERING_ACTOR",
         "run_id": "GITHUB_RUN_ID",
@@ -862,12 +868,12 @@ def main() -> None:
     context["artifact_prefix"] = os.environ.get("PPU_ARTIFACT_PREFIX", "")
     sync_request = os.environ.get("PPU_SYNC_REQUEST", "")
     inputs = json.loads(os.environ.get("PPU_INPUTS", "{}"))
-    if sync_request:
-        result = authorize_sync(json.loads(sync_request), context)
-    else:
-        result = authorize(
-            json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text()), inputs, context
-        )
+    result = authorize_dev(
+        json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text()),
+        inputs,
+        context,
+        json.loads(sync_request) if sync_request else None,
+    )
     args.output.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(result, indent=2), encoding="utf-8")
     if os.environ.get("GITHUB_OUTPUT"):

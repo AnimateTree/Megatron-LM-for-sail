@@ -9,7 +9,7 @@ on:
       sync_request:
         description: Published commit handoff from the trusted upstream sync workflow
         type: string
-        required: true
+        default: ''
     secrets:
       PPU_HOST_VOLUMES:
         required: false
@@ -22,20 +22,12 @@ on:
       PPU_POD_ASSETS_ROOT:
         required: false
   push:
-    branches: [main, dev]
-    tags: ['v*']
-  workflow_run:
-    workflows: [PPU PR request]
-    types: [completed]
+    branches: [dev]
   merge_group:
     types: [checks_requested]
-    branches: [main, dev]
+    branches: [dev]
   workflow_dispatch:
     inputs:
-      validation_sha:
-        description: Full feat/dev-ppu-ci HEAD for manual Quick and L0 validation only
-        type: string
-        default: ''
       test_kind:
         description: Unit tests or functional asset/regression checks
         type: choice
@@ -46,15 +38,6 @@ on:
         type: choice
         options: [assets, regression]
         default: assets
-      functional_capture_ref:
-        description: Source branch for a manual M890 golden capture
-        type: choice
-        options: [none, main, dev]
-        default: none
-      functional_capture_sha:
-        description: Full current SHA of the selected golden capture branch
-        type: string
-        default: ''
       functional_scope:
         description: Exact upstream DEV tier, the mr tier, the deduplicated active L0-L3 union, or auto (L1 nightly cadence for regression, all for assets)
         type: choice
@@ -117,17 +100,16 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ppu-build-${{ inputs.artifact_prefix }}${{ (github.event_name == 'workflow_run' && format('preflight-{0}', github.run_id)) || (github.event_name == 'workflow_dispatch' && (inputs.pr_number != '' || inputs.pr_sha != '' || inputs.pr_base_sha != '') && format('preflight-{0}', github.run_id)) || (startsWith(github.ref, 'refs/tags/v') && format('release-{0}', github.ref)) || (github.event_name == 'workflow_dispatch' && format('full-{0}', github.run_id)) || format('daily-{0}', github.ref) }}
-  cancel-in-progress: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/v') || github.event_name == 'merge_group' }}
+  group: ppu-dev-${{ (github.event_name == 'push' || github.event_name == 'merge_group') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'merge_group' }}
 jobs:
   authorize:
     if: >-
       vars.PPU_CI_ENABLED == 'true' &&
-      (contains(fromJSON('["refs/heads/main","refs/heads/dev"]'), github.ref) ||
-       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feat/dev-ppu-ci' &&
-        github.repository == 'flytiger-eco/Megatron-LM-for-sail' && inputs.validation_sha == github.sha) ||
-       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
-       (github.event_name == 'merge_group' && contains(fromJSON('["refs/heads/main","refs/heads/dev"]'), github.event.merge_group.base_ref))) &&
+      github.repository == 'flytiger-eco/Megatron-LM-for-sail' &&
+      ((github.ref == 'refs/heads/dev' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
+       (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/dev') ||
+       (github.ref == 'refs/heads/main' && (inputs.sync_request != '' || github.event_name == 'workflow_run'))) &&
       (github.event_name != 'workflow_run' ||
        (github.event.workflow_run.event == 'pull_request' &&
         github.event.workflow_run.conclusion == 'success' &&
@@ -138,7 +120,6 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-      actions: read
     outputs:
       allowed: ${{ steps.authorize.outputs.allowed }}
       target_sha: ${{ steps.authorize.outputs.target_sha }}
@@ -148,9 +129,10 @@ jobs:
       decision: ${{ steps.authorize.outputs.decision }}
       test_kind: ${{ steps.authorize.outputs.test_kind }}
     steps:
+      # A reusable workflow inherits the caller's github.workflow_sha on main.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.workflow_sha }}
+          ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || job.workflow_sha }}
           path: control
           persist-credentials: false
       - name: Resolve admission, test scope and source SHA
@@ -160,7 +142,9 @@ jobs:
           PPU_INPUTS: ${{ toJSON(inputs) }}
           PPU_ARTIFACT_PREFIX: ${{ inputs.artifact_prefix || '' }}
           PPU_SYNC_REQUEST: ${{ inputs.sync_request || '' }}
-          PPU_CONTROL_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.workflow_sha }}
+          PPU_CONTROL_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || job.workflow_sha }}
+          PPU_JOB_WORKFLOW_REF: ${{ job.workflow_ref }}
+          PPU_CALLER_SHA: ${{ github.workflow_sha }}
           PPU_WORKFLOW_REF: ${{ github.workflow_ref }}
         run: |
           python3 -I control/.github/scripts/ppu_pr_authorize.py authorize
@@ -203,7 +187,7 @@ jobs:
         run: python3 -I .ppu-ci/control/ppu_pr_authorize.py status
   invalidate-base:
     needs: authorize
-    if: github.event_name == 'push' && contains(fromJSON('["refs/heads/main","refs/heads/dev"]'), github.ref)
+    if: github.event_name == 'push' || inputs.sync_request != ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -239,7 +223,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.workflow_sha }}
+          ref: ${{ needs.authorize.outputs.control_sha }}
           path: control
           persist-credentials: false
       - uses: actions/download-artifact@v4
@@ -271,8 +255,8 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/flytiger-eco/Megatron-LM-for-sail
             org.opencontainers.image.revision=${{ needs.authorize.outputs.control_sha }}
-          cache-from: type=gha,scope=ppu-control-${{ inputs.validation_sha && 'candidate' || 'dev' }}
-          cache-to: type=gha,scope=ppu-control-${{ inputs.validation_sha && 'candidate' || 'dev' }},mode=max
+          cache-from: type=gha,scope=ppu-control-dev
+          cache-to: type=gha,scope=ppu-control-dev,mode=max
   execute:
     needs: [authorize, pr-pending, control-environment]
     if: >-

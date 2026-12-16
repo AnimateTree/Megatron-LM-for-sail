@@ -14,56 +14,6 @@ from test_ppu_quick import ROOT, auth, ci, context
 BRANCHES = ("main", "dev")
 
 
-@pytest.mark.parametrize(
-    "mutation",
-    ["valid", "push", "pr", "stale", "untrusted", "cpu", "source", "ref", "scope", "capture"],
-)
-def test_candidate_is_manual_pinned_and_separate_from_production(mutation):
-    ctx = context(ref=auth.policy.VALIDATION_REF)
-    sha = ctx["sha"]
-    inputs = {"scope": "quick", "validation_sha": sha}
-    github = FakeGitHub()
-    github.base_ref_sha = sha
-
-    def api(path):
-        if path.startswith("actions/workflows/ppu-control-tests.yml/runs?"):
-            assert f"head_sha={sha}" in path
-            conclusion = "failure" if mutation == "cpu" else "success"
-            return {"workflow_runs": [{"head_sha": sha, "conclusion": conclusion}]}
-        return github(path)
-
-    if mutation == "push":
-        ctx["event_name"] = "push"
-    elif mutation == "pr":
-        inputs["pr_number"] = "7"
-    elif mutation == "stale":
-        github.base_ref_sha = "a" * 40
-    elif mutation == "untrusted":
-        github.permission = "read"
-    elif mutation == "source":
-        ctx["control_sha"] = "c" * 40
-    elif mutation == "ref":
-        ctx = context(ref="refs/heads/dev")
-    elif mutation == "scope":
-        inputs["scope"] = "full"
-    elif mutation == "capture":
-        inputs["functional_capture_ref"] = "dev"
-    if mutation != "valid":
-        with pytest.raises(ValueError):
-            auth.authorize({}, inputs, ctx, api)
-        return
-    result = auth.authorize({}, inputs, ctx, api)
-    assert result["target_sha"] == result["control_sha"] == sha
-    assert result["pr_number"] == 0 and result["test_kind"] == "combined"
-    assert result["functional_policy"] == auth.policy.event_policy("push")
-    config = ci.select_config({"ref": ctx["ref"]}, ctx["event_name"], inputs)
-    assert config["scope"] == "quick" and config["threshold_percent"] == 100
-    assert auth.execution_guard(result, api)
-    github.base_ref_sha = "a" * 40
-    assert not auth.execution_guard(result, api)
-    assert not github.writes
-
-
 def request_event(github):
     pr = github.pull
     pr["head"]["ref"] = "feature"
@@ -205,6 +155,93 @@ def test_cpu_only_filter_preserves_runtime_and_dependency_coverage(filename, exp
             }
         ]
         assert not auth.cpu_only(7, pull, lambda _: renamed)
+
+
+def dev_context(ctx, control):
+    return dict(
+        ctx,
+        job_workflow_ref=f"{ctx['repository']}/.github/workflows/cicd-ppu.yml@{auth.DEV_REF}",
+        caller_sha=ctx["sha"],
+        control_sha=control,
+    )
+
+
+@pytest.mark.parametrize("event_name", ["push", "workflow_dispatch"])
+def test_dev_direct_workflow_binds_current_control(event_name):
+    github = FakeGitHub()
+    ctx = context(event_name, auth.DEV_REF)
+    ctx["sha"] = github.base_ref_sha
+    ctx = dev_context(ctx, ctx["sha"])
+    result = auth.authorize_dev({}, {}, ctx, api=github)
+    assert result["allowed"] and result["target_sha"] == result["control_sha"] == ctx["sha"]
+    if event_name == "push":
+        assert result["test_kind"] == "combined"
+        assert result["functional_policy"] == auth.policy.event_policy("push")
+    assert auth.execution_guard(result, github)
+    github.base_ref_sha = "9" * 40
+    assert not auth.execution_guard(result, github)
+    with pytest.raises(auth.StaleSnapshot):
+        auth.authorize_dev({}, {}, ctx, api=github)
+
+
+@pytest.mark.parametrize("change", ["caller_sha", "workflow_ref", "job_workflow_ref", "control_sha", "base", "fork"])
+def test_dev_receiver_rejects_wrong_source_or_caller(change):
+    github = FakeGitHub()
+    github.pull["base"]["ref"] = "main" if change == "base" else "dev"
+    if change == "fork":
+        github.pull["head"]["repo"]["full_name"] = "someone/fork"
+    ctx = dev_context(context("workflow_run"), github.base_ref_sha)
+    if change in ctx:
+        ctx[change] = "f" * 40
+    with pytest.raises(ValueError):
+        auth.authorize_dev(request_event(github), {}, ctx, api=github)
+    assert not github.writes
+
+
+@pytest.mark.parametrize("change", ["head", "labels", "base", "draft", "none"])
+def test_dev_status_is_bound_to_merge_and_current_pr(monkeypatch, change):
+    github = FakeGitHub()
+    github.pull["base"]["ref"] = "dev"
+    ctx = dev_context(context("workflow_run"), github.base_ref_sha)
+    monkeypatch.setenv("GITHUB_REPOSITORY", ctx["repository"])
+    monkeypatch.setenv("GITHUB_RUN_ID", ctx["run_id"])
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", ctx["run_attempt"])
+    event = request_event(github)
+    result = auth.authorize_dev(event, {}, ctx, api=github)
+    assert result["allowed"] and result["target_sha"] == github.pull["merge_commit_sha"]
+    assert result["control_sha"] == result["base_sha"] != ctx["caller_sha"]
+    assert auth.publish_status(result, "pending", result["reason"], github) == "published"
+    assert github.writes[0]["context"] == "PPU dev PR Quick"
+    assert auth.execution_guard(result, github)
+    if change == "head":
+        github.pull["head"]["sha"] = "f" * 40
+    elif change == "labels":
+        github.pull["labels"] = [{"name": "Run tests"}]
+    elif change == "base":
+        github.base_ref_sha = "f" * 40
+    elif change == "draft":
+        github.pull["draft"] = True
+        assert auth.authorize_dev(event, {}, ctx, api=github)["decision"] == "draft"
+    else:
+        assert auth.publish_status(result, "success", "passed", github) == "published"
+        return
+    assert not auth.execution_guard(result, github)
+    assert auth.publish_status(result, "success", "passed", github) == "stale"
+    assert len(github.writes) == 1
+
+
+def test_dev_sync_uses_published_control_and_rejects_superseded_commit():
+    request, caller, api, state = sync_fixture("dev")
+    ctx = dev_context(caller, request["target_sha"])
+    result = auth.authorize_dev({}, {}, ctx, request, api)
+    assert result["event_name"] == "push"
+    assert result["target_sha"] == result["control_sha"] != caller["sha"]
+    with pytest.raises(ValueError):
+        auth.authorize_dev({}, {}, ctx, dict(request, target_branch="main"), api)
+    state["head"] = "f" * 40
+    assert not auth.execution_guard(result, api)
+    with pytest.raises(auth.StaleSnapshot):
+        auth.authorize_dev({}, {}, ctx, request, api)
 
 
 def sync_fixture(branch):

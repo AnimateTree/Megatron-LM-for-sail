@@ -789,33 +789,32 @@ def test_workflow_trust_and_resource_boundaries():
     events = build.get("on", build.get(True))
     assert set(events) == {
         "push",
-        "workflow_run",
         "workflow_dispatch",
         "merge_group",
         "workflow_call",
     }
-    assert events["push"]["tags"] == ["v*"]
-    assert auth.BRANCH == BRANCH == "refs/heads/main"
-    assert events["push"]["branches"] == ["main", "dev"]
-    assert events["merge_group"]["branches"] == ["main", "dev"]
+    assert events["push"] == {"branches": ["dev"]}
+    assert events["merge_group"]["branches"] == ["dev"]
+    assert events["workflow_call"]["inputs"]["sync_request"]["default"] == ""
     request = yaml.safe_load((ROOT / ".github/workflows/ppu-pr-request.yml").read_text())
-    assert events["workflow_run"] == {"workflows": [request["name"]], "types": ["completed"]}
+    assert request["name"] == "PPU PR request"
     assert request["permissions"] == {}
     assert request.get("on", request.get(True))["pull_request"]["branches"] == ["main", "dev"]
     assert all("uses" not in step for step in request["jobs"]["notify"]["steps"])
     authorize_if = build["jobs"]["authorize"]["if"]
     for ref in auth.policy.REFS:
         assert ref in authorize_if
-    assert 'github.event.merge_group.base_ref)' in authorize_if
-    assert "github.event_name == 'push'" in build["jobs"]["invalidate-base"]["if"]
-    assert auth.policy.BRANCHES == ("main", "dev")
-    assert "github.event_name == 'workflow_dispatch'" in authorize_if
-    assert "inputs.validation_sha == github.sha" in authorize_if
-    assert auth.policy.VALIDATION_REF in authorize_if
-    assert auth.policy.VALIDATION_REF not in auth.policy.REFS
+    assert "github.event.merge_group.base_ref == 'refs/heads/dev'" in authorize_if
+    assert "github.event_name == 'workflow_run'" in authorize_if
+    invalidation = build["jobs"]["invalidate-base"]["if"]
+    assert "github.event_name == 'push'" in invalidation and "inputs.sync_request" in invalidation
     assert build["jobs"]["authorize"]["runs-on"] == "ubuntu-latest"
     control_ref = build["jobs"]["authorize"]["steps"][0]["with"]["ref"]
-    assert build["jobs"]["control-environment"]["steps"][0]["with"]["ref"] == control_ref
+    assert "job.workflow_sha" in control_ref and "github.workflow_sha" not in control_ref
+    assert build["jobs"]["authorize"]["steps"][1]["env"]["PPU_CONTROL_SHA"] == control_ref
+    assert "needs.authorize.outputs.control_sha" in (
+        build["jobs"]["control-environment"]["steps"][0]["with"]["ref"]
+    )
     assert execute["jobs"]["configure"]["if"] == "inputs.allowed"
     assert ut["jobs"]["test"]["strategy"]["max-parallel"] == 1
     assert "inputs.threshold_percent" in ut["jobs"]["result"]["name"]
@@ -846,8 +845,7 @@ def test_workflow_trust_and_resource_boundaries():
     assert 'install -m 0644 /build/control/ppu_pytest_policy.py' in dockerfile
     assert "install -m 0644 .github/scripts/ppu_pytest_policy.py" not in build_script
     assert "secrets: inherit" not in (ROOT / ".github/workflows/cicd-ppu.yml").read_text()
-    assert "release-{0}" in build["concurrency"]["group"]
-    assert "full-{0}" in build["concurrency"]["group"]
+    assert build["concurrency"]["group"].startswith("ppu-dev-")
     assert "workflow_dispatch" not in build["concurrency"]["cancel-in-progress"]
     assert "workflow_run" not in build["concurrency"]["cancel-in-progress"]
 
