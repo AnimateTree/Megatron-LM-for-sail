@@ -796,16 +796,15 @@ def test_workflow_trust_and_resource_boundaries():
     assert events["push"] == {"branches": ["dev"]}
     assert events["merge_group"]["branches"] == ["dev"]
     assert events["workflow_call"]["inputs"]["sync_request"]["default"] == ""
-    request = yaml.safe_load((ROOT / ".github/workflows/ppu-pr-request.yml").read_text())
-    assert request["name"] == "PPU PR request"
-    assert request["permissions"] == {}
-    assert request.get("on", request.get(True))["pull_request"]["branches"] == ["main", "dev"]
-    assert all("uses" not in step for step in request["jobs"]["notify"]["steps"])
+    assert not (ROOT / ".github/workflows/ppu-pr-request.yml").exists()
+    assert not {"pr_number", "pr_sha", "pr_base_sha"} & events["workflow_dispatch"]["inputs"].keys()
+    assert "github.event.issue.pull_request" in build["jobs"]["authorize"]["if"]
+    assert "startsWith(github.event.comment.body, '/ci ')" in build["jobs"]["authorize"]["if"]
     authorize_if = build["jobs"]["authorize"]["if"]
     for ref in auth.policy.REFS:
         assert ref in authorize_if
     assert "github.event.merge_group.base_ref == 'refs/heads/dev'" in authorize_if
-    assert "github.event_name == 'workflow_run'" in authorize_if
+    assert "github.event_name == 'issue_comment'" in authorize_if
     invalidation = build["jobs"]["invalidate-base"]["if"]
     assert "github.event_name == 'push'" in invalidation and "inputs.sync_request" in invalidation
     assert build["jobs"]["authorize"]["runs-on"] == "ubuntu-latest"
@@ -847,7 +846,7 @@ def test_workflow_trust_and_resource_boundaries():
     assert "secrets: inherit" not in (ROOT / ".github/workflows/cicd-ppu.yml").read_text()
     assert build["concurrency"]["group"].startswith("ppu-dev-")
     assert "workflow_dispatch" not in build["concurrency"]["cancel-in-progress"]
-    assert "workflow_run" not in build["concurrency"]["cancel-in-progress"]
+    assert "issue_comment" not in build["concurrency"]["cancel-in-progress"]
 
 
 TOOL_STUB = r'''

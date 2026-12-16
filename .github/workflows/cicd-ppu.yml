@@ -69,18 +69,6 @@ on:
         description: Exact bucket for non-PR manual DEV/full diagnostics only; leave empty to preserve the original scope
         type: string
         default: ''
-      pr_number:
-        description: PR number to test; current head and base are resolved automatically
-        type: string
-        default: ''
-      pr_sha:
-        description: Optional full PR head SHA; provide both SHAs to pin the initial request
-        type: string
-        default: ''
-      pr_base_sha:
-        description: Optional full target branch SHA; leave both SHAs empty for the current PR
-        type: string
-        default: ''
       build:
         description: Build artifacts (disabling also skips UT)
         type: boolean
@@ -109,13 +97,10 @@ jobs:
       github.repository == 'flytiger-eco/Megatron-LM-for-sail' &&
       ((github.ref == 'refs/heads/dev' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
        (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/dev') ||
-       (github.ref == 'refs/heads/main' && (inputs.sync_request != '' || github.event_name == 'workflow_run'))) &&
-      (github.event_name != 'workflow_run' ||
-       (github.event.workflow_run.event == 'pull_request' &&
-        github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.path == '.github/workflows/ppu-pr-request.yml' &&
-        github.event.workflow_run.head_repository.full_name == github.repository &&
-        startsWith(github.event.workflow_run.display_title, 'PPU PR ')))
+       (github.ref == 'refs/heads/main' && (inputs.sync_request != '' || github.event_name == 'issue_comment'))) &&
+      (github.event_name != 'issue_comment' ||
+       (github.event.action == 'created' && github.event.issue.pull_request &&
+        startsWith(github.event.comment.body, '/ci ')))
     runs-on: ubuntu-latest
     permissions:
       contents: read

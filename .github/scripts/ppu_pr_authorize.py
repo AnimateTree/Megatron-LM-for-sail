@@ -131,47 +131,58 @@ def resume_authorization(authorization: dict, api=github_api) -> dict:
         or not 1 <= int(authorization["run_attempt"]) <= attempt
     ):
         raise ValueError("Authorization belongs to a different run or a future attempt")
+    if authorization.get("comment_id"):
+        require_maintainer(authorization["actor"], api)
     if attempt > 1:
         require_maintainer(os.environ["GITHUB_TRIGGERING_ACTOR"], api)
     return {**authorization, "run_attempt": attempt}
 
 
-def pr_from_request(event: dict, context: dict, api) -> dict:
-    """Use the notification only to locate a GitHub-associated, same-repo PR."""
-    run = event["workflow_run"]
+def pr_from_comment(event: dict, context: dict, api) -> dict:
+    """Resolve a single, unedited /ci command using only trusted GitHub metadata."""
     repo = context["repository"]
+    issue, comment = event["issue"], event["comment"]
+    actor, number = context["actor"], issue["number"]
     if (
-        context["ref"] != BRANCH
+        context["event_name"] != "issue_comment"
+        or context["ref"] != BRANCH
         or context["workflow_ref"] != f"{repo}/.github/workflows/cicd-ppu.yml@{BRANCH}"
         or context["sha"] != context.get("caller_sha", context["control_sha"])
-        or event["action"] != "completed"
-        or run["event"] != "pull_request"
-        or run["path"] != ".github/workflows/ppu-pr-request.yml"
-        or run["conclusion"] != "success"
-        or run["repository"]["full_name"] != repo
-        or (run.get("head_repository") or {}).get("full_name") != repo
+        or event["action"] != "created"
+        or event["repository"]["full_name"] != repo
+        or not issue.get("pull_request")
+        or not re.fullmatch(r"[1-9][0-9]{0,8}", str(number))
+        or type(comment["id"]) is not int
+        or comment["user"]["type"] != "User"
+        or comment["user"]["login"] != actor
     ):
-        raise ValueError("Invalid PPU PR notification")
-    # A branch can have multiple PRs. Never authorize from a run title alone.
-    matches = [
-        item for item in run["pull_requests"]
-        if run["display_title"] == f"PPU PR {item['number']}"
-    ]
-    if len(matches) != 1 or not re.fullmatch(r"[1-9][0-9]{0,8}", str(matches[0]["number"])):
-        raise ValueError("Missing or ambiguous PR association")
-    linked = matches[0]
-    number = linked["number"]
+        raise ValueError("Invalid PPU CI comment event")
+    match = re.fullmatch(
+        r"/ci +(?:https://github\.com/([\w.-]+/[\w.-]+)/commit/)?([0-9a-fA-F]{40}) *",
+        comment["body"],
+    )
+    if not match:
+        raise ValueError("Use /ci <full head SHA or GitHub commit URL> on one line")
+    require_maintainer(actor, api)
+    live = api(f"issues/comments/{comment['id']}")
+    if (
+        live["issue_url"] != f"https://api.github.com/repos/{repo}/issues/{number}"
+        or live["user"]["id"] != comment["user"]["id"]
+        or live["body"] != comment["body"]
+        or live["updated_at"] != live["created_at"]
+    ):
+        raise StaleSnapshot("CI comment changed; post a new /ci command")
     pr = api(f"pulls/{number}")
     if (
         pr["base"]["repo"]["full_name"] != repo
+        or pr["base"]["ref"] not in policy.BRANCHES
+        or pr["state"] != "open"
         or (pr["head"].get("repo") or {}).get("full_name") != repo
-        or pr["base"]["ref"] != linked["base"]["ref"]
-        or pr["head"]["ref"] != run["head_branch"]
-        or full_sha(pr["head"]["sha"]) != full_sha(run["head_sha"])
-        or full_sha(linked["head"]["sha"]) != full_sha(run["head_sha"])
+        or (match[1] and match[1].lower() != repo.lower())
+        or full_sha(pr["head"]["sha"]) != full_sha(match[2])
     ):
-        raise StaleSnapshot("PR changed since the notification")
-    return {"number": number, "pull_request": pr}
+        raise StaleSnapshot("Expected the current head of an open, same-repository PR")
+    return {"number": number, "pull_request": pr, "comment_id": comment["id"]}
 
 
 def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=time.sleep) -> dict:
@@ -179,9 +190,9 @@ def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=ti
     if context.get("artifact_prefix"):
         raise ValueError("Artifact namespaces are reserved for the trusted sync handoff")
     event_name, ref = context["event_name"], context["ref"]
-    if event_name == "workflow_run":
-        event = pr_from_request(event, context, api)
-    automatic_pr = event_name in ("workflow_run", "pull_request_target")
+    if event_name == "issue_comment":
+        event = pr_from_comment(event, context, api)
+    automatic_pr = event_name in ("issue_comment", "pull_request_target")
     base_ref = (
         f"refs/heads/{event['pull_request']['base']['ref']}"
         if automatic_pr
@@ -215,6 +226,8 @@ def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=ti
         "base_ref": base_ref,
         "test_kind": test_kind,
     }
+    if event_name == "issue_comment":
+        result["comment_id"] = event["comment_id"]
     if result["run_attempt"] > 1:
         require_maintainer(context["triggering_actor"], api)
     if event_name == "workflow_dispatch":
@@ -489,9 +502,9 @@ def authorize_dev(event: dict, inputs: dict, context: dict, sync_request=None, a
         if name in ("push", "workflow_dispatch"):
             if context["ref"] != DEV_REF or context["sha"] != control:
                 raise ValueError("Direct dev runs require the dev control commit")
-        elif name not in ("workflow_run", "merge_group"):
+        elif name not in ("issue_comment", "merge_group"):
             raise ValueError("Unsupported dev trigger")
-        if name != "workflow_run" and context["workflow_ref"] != expected:
+        if name != "issue_comment" and context["workflow_ref"] != expected:
             raise ValueError("Unexpected direct caller")
         result = authorize(event, inputs, context, api)
     if result["base_ref"] != DEV_REF:
@@ -501,8 +514,6 @@ def authorize_dev(event: dict, inputs: dict, context: dict, sync_request=None, a
     ):
         raise StaleSnapshot("Dev control changed; start a fresh run")
     result["caller_sha"] = context["caller_sha"]
-    if name == "workflow_run":
-        result["notification_run_id"] = event["workflow_run"].get("id")
     return result
 
 
@@ -787,7 +798,7 @@ def preflight_summary(result: dict, inputs: dict) -> str:
             "test_kind",
             "base_ref",
             "pr_number",
-            "notification_run_id",
+            "comment_id",
             "caller_sha",
             "control_sha",
             "target_sha",
@@ -836,8 +847,7 @@ def main() -> None:
         authorization = resume_authorization(json.loads(path.read_text()), github_api)
         if not execution_guard(authorization, github_api):
             raise SystemExit(
-                "PR code, base, scope or status changed; use Re-run all jobs to replan, "
-                "or Run workflow with only the current PR number"
+                "PR code, base, scope or status changed; post /ci with the current head SHA"
             )
         return
     if args.mode == "status":
@@ -875,6 +885,10 @@ def main() -> None:
     context["artifact_prefix"] = os.environ.get("PPU_ARTIFACT_PREFIX", "")
     sync_request = os.environ.get("PPU_SYNC_REQUEST", "")
     inputs = json.loads(os.environ.get("PPU_INPUTS", "{}"))
+    if context["event_name"] in ("pull_request_target", "workflow_run") or any(
+        inputs.get(key) for key in ("pr_number", "pr_sha", "pr_base_sha")
+    ):
+        raise ValueError("PR tests require /ci <full head SHA>")
     result = authorize_dev(
         json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text()),
         inputs,

@@ -14,65 +14,126 @@ from test_ppu_quick import ROOT, auth, ci, context
 BRANCHES = ("main", "dev")
 
 
-def request_event(github):
-    pr = github.pull
-    pr["head"]["ref"] = "feature"
+def request_event(github, body=None):
+    repo = github.pull["base"]["repo"]
+    github.comment = {
+        "id": 456,
+        "user": {"id": 42, "login": "maintainer", "type": "User"},
+        "body": body or "/ci " + github.pull["head"]["sha"],
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "issue_url": f"https://api.github.com/repos/{repo['full_name']}/issues/7",
+    }
     return {
-        "action": "completed",
-        "workflow_run": {
-            "id": 456,
-            "event": "pull_request",
-            "path": ".github/workflows/ppu-pr-request.yml",
-            "conclusion": "success",
-            "display_title": "PPU PR 7",
-            "repository": pr["base"]["repo"].copy(),
-            "head_repository": pr["head"]["repo"].copy(),
-            "head_branch": pr["head"]["ref"],
-            "head_sha": pr["head"]["sha"],
-            "pull_requests": [dict(copy.deepcopy(pr), number=7)],
-        },
+        "action": "created",
+        "repository": repo.copy(),
+        "issue": {"number": 7, "pull_request": {"url": "pulls/7"}},
+        "comment": copy.deepcopy(github.comment),
     }
 
 
 @pytest.mark.parametrize("branch", BRANCHES)
-def test_notification_reauthorizes_current_pr_and_pins_merge(branch):
+@pytest.mark.parametrize("permission", ["write", "maintain", "admin"])
+@pytest.mark.parametrize("url", [True, False])
+def test_ci_comment_checks_write_access_and_pins_merge(branch, permission, url):
     github = FakeGitHub()
+    github.permission = permission
     github.pull["base"]["ref"] = branch
-    event = request_event(github)
+    ctx = context("issue_comment")
+    prefix = f"https://github.com/{ctx['repository']}/commit/" if url else ""
+    event = request_event(github, "/ci " + prefix + github.pull["head"]["sha"])
     github.pull["labels"] = [{"name": "Run functional tests"}]
-    result = auth.authorize(event, {}, context("workflow_run"), github)
-    assert result["allowed"] and not result["manual_pr"]
+    result = auth.authorize(event, {}, ctx, github)
+    assert "collaborators/maintainer/permission" in github.calls
+    assert result["allowed"] and not result["manual_pr"] and result["comment_id"] == 456
     assert result["base_ref"] == f"refs/heads/{branch}"
     assert result["target_sha"] == github.pull["merge_commit_sha"]
     assert result["functional_policy"]["functional_scope"] == "L1"
-    config = ci.select_config(event, "workflow_run", {"build": False, "unit_test": False})
+    config = ci.select_config(event, "issue_comment", {"build": False, "unit_test": False})
     assert config["trigger_kind"] == "pr" and config["build"] and config["unit_test"]
     github.pull["draft"] = True
-    assert auth.authorize(event, {}, context("workflow_run"), github)["decision"] == "draft"
+    assert auth.authorize(event, {}, ctx, github)["decision"] == "draft"
 
 
-@pytest.mark.parametrize("change", [
-    {"event": "push"}, {"path": ".github/workflows/other.yml"}, {"conclusion": "failure"},
-    {"head_repository": {"full_name": "other/fork"}}, {"head_sha": "9" * 40},
-    {"head_branch": "another"}, {"pull_requests": []}, {"display_title": "PPU PR 8"},
+@pytest.mark.parametrize("body", [
+    "/ci", "/ci HEAD", "/ci " + "a" * 7, "/ci " + "b" * 40, "/ci " + "a" * 41,
+    "/ci https://github.com/other/fork/commit/" + "a" * 40,
+    "/ci " + "a" * 40 + "\nsecond line", "quoted /ci " + "a" * 40,
+    "/ci " + "a" * 40 + " --full", "/ci $(id)", "/ok to test " + "a" * 40,
 ])
-def test_notification_rejects_unbound_or_untrusted_runs(change):
+def test_ci_requires_one_exact_current_head(body):
     github = FakeGitHub()
-    event = request_event(github)
-    event["workflow_run"].update(change)
     with pytest.raises(ValueError):
-        auth.authorize(event, {}, context("workflow_run"), github)
+        auth.authorize(request_event(github, body), {}, context("issue_comment"), github)
     assert not github.writes
 
 
-def test_notification_rejects_stale_pr_and_non_default_control():
+@pytest.mark.parametrize("change", [
+    "read", "triage", "none", "bot", "actor", "issue", "edited", "edited_live",
+    "wrong_issue", "fork", "closed", "ref", "workflow", "changed_head", "denied_retry",
+])
+def test_ci_rejects_untrusted_or_changed_request(change):
     github = FakeGitHub()
+    ctx = context("issue_comment")
     event = request_event(github)
+    if change in ("read", "triage", "none"):
+        github.permission = change
+    elif change == "bot":
+        event["comment"]["user"]["type"] = "Bot"
+    elif change == "actor":
+        ctx["actor"] = "other"
+    elif change == "issue":
+        del event["issue"]["pull_request"]
+    elif change == "edited":
+        event["action"] = "edited"
+    elif change == "edited_live":
+        github.comment["updated_at"] = "2026-01-02T00:00:00Z"
+    elif change == "wrong_issue":
+        github.comment["issue_url"] += "0"
+    elif change == "fork":
+        github.pull["head"]["repo"]["full_name"] = "other/fork"
+    elif change == "closed":
+        github.pull["state"] = "closed"
+    elif change == "ref":
+        ctx["ref"] = "refs/heads/dev"
+    elif change == "workflow":
+        ctx["workflow_ref"] = ctx["workflow_ref"].replace("cicd-ppu", "other")
+    elif change == "changed_head":
+        github.pull["head"]["sha"] = "9" * 40
+    else:
+        ctx.update(run_attempt="2", triggering_actor="reader")
+        github.mutate = lambda path: setattr(github, "permission", "read") if "reader" in path else None
     with pytest.raises(ValueError):
-        auth.authorize(event, {}, context("workflow_run", "refs/heads/dev"), github)
-    github.pull["head"]["sha"] = "9" * 40
-    with pytest.raises(auth.StaleSnapshot):
-        auth.authorize(event, {}, context("workflow_run"), github)
+        auth.authorize(event, {}, ctx, github)
+    assert not github.writes
+
+
+@pytest.mark.parametrize("event,inputs", [
+    ("pull_request_target", {}), ("workflow_run", {}),
+    ("workflow_dispatch", {"pr_number": "7"}), ("workflow_dispatch", {"pr_sha": "a" * 40}),
+])
+def test_cli_rejects_old_pr_entry_points(monkeypatch, event, inputs):
+    ctx = context(event)
+    for key in ("event_name", "ref", "sha", "repository", "actor", "triggering_actor", "run_id", "run_attempt"):
+        monkeypatch.setenv("GITHUB_" + key.upper(), ctx[key])
+    for key in ("workflow_ref", "control_sha"):
+        monkeypatch.setenv("PPU_" + key.upper(), ctx[key])
+    monkeypatch.setenv("PPU_CALLER_SHA", ctx["sha"])
+    monkeypatch.setenv("PPU_JOB_WORKFLOW_REF", ctx["workflow_ref"])
+    monkeypatch.setenv("PPU_INPUTS", json.dumps(inputs))
+    monkeypatch.setattr(sys, "argv", ["ppu_pr_authorize.py", "authorize"])
+    with pytest.raises(ValueError, match="PR tests require /ci"):
+        auth.main()
+
+
+def test_ci_rechecks_permission_before_execution(monkeypatch):
+    github = FakeGitHub()
+    result = auth.authorize(request_event(github), {}, context("issue_comment"), github)
+    monkeypatch.setenv("GITHUB_RUN_ID", result["run_id"])
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    github.permission = "read"
+    with pytest.raises(ValueError, match="write"):
+        auth.resume_authorization(result, github)
 
 
 @pytest.mark.parametrize("branch", BRANCHES)
@@ -191,7 +252,7 @@ def test_dev_receiver_rejects_wrong_source_or_caller(change):
     github.pull["base"]["ref"] = "main" if change == "base" else "dev"
     if change == "fork":
         github.pull["head"]["repo"]["full_name"] = "someone/fork"
-    ctx = dev_context(context("workflow_run"), github.base_ref_sha)
+    ctx = dev_context(context("issue_comment"), github.base_ref_sha)
     if change in ctx:
         ctx[change] = "f" * 40
     with pytest.raises(ValueError):
@@ -203,7 +264,7 @@ def test_dev_receiver_rejects_wrong_source_or_caller(change):
 def test_dev_status_is_bound_to_merge_and_current_pr(monkeypatch, change):
     github = FakeGitHub()
     github.pull["base"]["ref"] = "dev"
-    ctx = dev_context(context("workflow_run"), github.base_ref_sha)
+    ctx = dev_context(context("issue_comment"), github.base_ref_sha)
     monkeypatch.setenv("GITHUB_REPOSITORY", ctx["repository"])
     monkeypatch.setenv("GITHUB_RUN_ID", ctx["run_id"])
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", ctx["run_attempt"])
@@ -211,7 +272,7 @@ def test_dev_status_is_bound_to_merge_and_current_pr(monkeypatch, change):
     result = auth.authorize_dev(event, {}, ctx, api=github)
     assert result["allowed"] and result["target_sha"] == github.pull["merge_commit_sha"]
     assert result["control_sha"] == result["base_sha"] != ctx["caller_sha"]
-    assert result["caller_sha"] == ctx["caller_sha"] and result["notification_run_id"] == 456
+    assert result["caller_sha"] == ctx["caller_sha"] and result["comment_id"] == 456
     assert auth.publish_status(result, "pending", result["reason"], github) == "published"
     assert github.writes[0]["context"] == "PPU dev PR Quick"
     assert auth.execution_guard(result, github)

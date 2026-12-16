@@ -136,10 +136,10 @@ def combined_output(tmp_path, trigger="push", labels=(), **changes):
         "allowed": True,
         "test_kind": "combined",
         "event_name": trigger,
-        "pr_number": 7 if trigger in ("workflow_run", "pull_request_target") else 0,
+        "pr_number": 7 if trigger in ("issue_comment", "pull_request_target") else 0,
         "labels": list(labels),
         "functional_policy": functional.event_policy(
-            "pr" if trigger in ("workflow_run", "pull_request_target") else trigger, labels
+            "pr" if trigger in ("issue_comment", "pull_request_target") else trigger, labels
         ),
         **identity,
         "run_id": "123",
@@ -152,7 +152,7 @@ def combined_output(tmp_path, trigger="push", labels=(), **changes):
     return output
 
 
-@pytest.mark.parametrize("trigger", ["push", "workflow_run"])
+@pytest.mark.parametrize("trigger", ["push", "issue_comment"])
 def test_dev_combines_numeric_l0_and_requires_assets(tmp_path, trigger):
     output = combined_output(tmp_path, trigger, base_ref=auth.DEV_REF)
     plan = functional.combine(ROOT, ROOT, output)
@@ -164,7 +164,7 @@ def test_dev_combines_numeric_l0_and_requires_assets(tmp_path, trigger):
     ).read_text()
 
 
-@pytest.mark.parametrize("trigger", ["pull_request_target", "workflow_run"])
+@pytest.mark.parametrize("trigger", ["pull_request_target", "issue_comment"])
 def test_combine_attaches_verified_functional_plan(tmp_path, monkeypatch, trigger):
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "outputs"))
     output = combined_output(tmp_path, trigger, ("Run tests",))

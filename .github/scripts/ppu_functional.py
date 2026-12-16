@@ -118,7 +118,7 @@ def authorization_trigger(authorization: dict) -> str:
     if event in ("push", "merge_group"):
         return event
     if authorization.get("pr_number") and event in (
-        "workflow_run", "pull_request_target", "workflow_dispatch"
+        "issue_comment", "pull_request_target", "workflow_dispatch"
     ):
         return "pr"
     raise ValueError("Combined functional runs require a main push, merge queue, or PR trigger")
