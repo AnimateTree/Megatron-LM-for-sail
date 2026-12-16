@@ -35,8 +35,13 @@ flowchart TD
   不是每次 Build/UT/FT 的前置 job，也不消耗 PPU。
 
 `ppu_policy.py` 集中维护规则；`ppu_pr_authorize.py` 读取 GitHub 状态、固定 head/base/merge SHA，
-并在排队后复查，防止旧提交的结果用于新提交。SAIL 保留 `pull_request_target` 入口，
-没有接入 NVIDIA copy-pr-bot 或 NVIDIA runner。控制代码来自受信任分支，被测代码使用固定的 target SHA。
+并在排队后复查，防止旧提交的结果用于新提交。
+
+`main` 和 `dev` 需要各自保留 `ppu-pr-request.yml`。它通过 `pull_request` 发出通知，
+不检出代码，也不申请令牌权限。`main` 上的 `cicd-ppu.yml` 通过 `workflow_run`
+接收通知，只处理 GitHub 关联的本仓库 PR，并通过 API 复查分支、提交、草稿状态和标签。
+控制代码来自默认分支，不读取通知工作流的产物。外部 fork、合并冲突或通知缺失时，
+维护者可在审查代码并解决冲突后按下节手动验证。
 
 ## 重跑与手动验证 PR
 

@@ -761,7 +761,7 @@ def test_workflow_trust_and_resource_boundaries():
     events = build.get("on", build.get(True))
     assert set(events) == {
         "push",
-        "pull_request_target",
+        "workflow_run",
         "workflow_dispatch",
         "merge_group",
         "workflow_call",
@@ -769,8 +769,12 @@ def test_workflow_trust_and_resource_boundaries():
     assert events["push"]["tags"] == ["v*"]
     assert auth.BRANCH == BRANCH == "refs/heads/main"
     assert events["push"]["branches"] == ["main", "dev"]
-    for event_name in ("pull_request_target", "merge_group"):
-        assert events[event_name]["branches"] == ["main", "dev"]
+    assert events["merge_group"]["branches"] == ["main", "dev"]
+    request = yaml.safe_load((ROOT / ".github/workflows/ppu-pr-request.yml").read_text())
+    assert events["workflow_run"] == {"workflows": [request["name"]], "types": ["completed"]}
+    assert request["permissions"] == {}
+    assert request.get("on", request.get(True))["pull_request"]["branches"] == ["main", "dev"]
+    assert all("uses" not in step for step in request["jobs"]["notify"]["steps"])
     authorize_if = build["jobs"]["authorize"]["if"]
     for ref in auth.policy.REFS:
         assert ref in authorize_if
@@ -814,7 +818,7 @@ def test_workflow_trust_and_resource_boundaries():
     assert "release-{0}" in build["concurrency"]["group"]
     assert "full-{0}" in build["concurrency"]["group"]
     assert "workflow_dispatch" not in build["concurrency"]["cancel-in-progress"]
-    assert "pull_request_target" not in build["concurrency"]["cancel-in-progress"]
+    assert "workflow_run" not in build["concurrency"]["cancel-in-progress"]
 
 
 TOOL_STUB = r'''

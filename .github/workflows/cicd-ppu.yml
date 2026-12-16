@@ -24,9 +24,9 @@ on:
   push:
     branches: [main, dev]
     tags: ['v*']
-  pull_request_target:
-    branches: [main, dev]
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited, closed, labeled, unlabeled]
+  workflow_run:
+    workflows: [PPU PR request]
+    types: [completed]
   merge_group:
     types: [checks_requested]
     branches: [main, dev]
@@ -113,7 +113,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ppu-build-${{ inputs.artifact_prefix }}${{ (github.event_name == 'pull_request_target' && format('preflight-{0}', github.run_id)) || (github.event_name == 'workflow_dispatch' && (inputs.pr_number != '' || inputs.pr_sha != '' || inputs.pr_base_sha != '') && format('preflight-{0}', github.run_id)) || (startsWith(github.ref, 'refs/tags/v') && format('release-{0}', github.ref)) || (github.event_name == 'workflow_dispatch' && format('full-{0}', github.run_id)) || format('daily-{0}', github.ref) }}
+  group: ppu-build-${{ inputs.artifact_prefix }}${{ (github.event_name == 'workflow_run' && format('preflight-{0}', github.run_id)) || (github.event_name == 'workflow_dispatch' && (inputs.pr_number != '' || inputs.pr_sha != '' || inputs.pr_base_sha != '') && format('preflight-{0}', github.run_id)) || (startsWith(github.ref, 'refs/tags/v') && format('release-{0}', github.ref)) || (github.event_name == 'workflow_dispatch' && format('full-{0}', github.run_id)) || format('daily-{0}', github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/v') || github.event_name == 'merge_group' }}
 jobs:
   authorize:
@@ -122,10 +122,12 @@ jobs:
       (contains(fromJSON('["refs/heads/main","refs/heads/dev"]'), github.ref) ||
        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
        (github.event_name == 'merge_group' && contains(fromJSON('["refs/heads/main","refs/heads/dev"]'), github.event.merge_group.base_ref))) &&
-      !(github.event_name == 'pull_request_target' && github.event.action == 'edited' && !github.event.changes.base) &&
-      !(github.event_name == 'pull_request_target' &&
-        contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
-        !contains(fromJSON('["Run tests","Run functional tests"]'), github.event.label.name))
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.path == '.github/workflows/ppu-pr-request.yml' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        startsWith(github.event.workflow_run.display_title, 'PPU PR ')))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -218,8 +220,7 @@ jobs:
        (needs.pr-pending.result == 'success' && needs.pr-pending.outputs.status_result == 'published'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # Only the trusted control checkout is built here, so permit cache exports
-    # even when pull_request_target defaults to read-only cache access.
+    # Only the trusted control checkout is built here.
     cache-mode: write
     permissions:
       contents: read

@@ -42,9 +42,15 @@ flowchart TD
 
 `ppu_policy.py` owns the shared policy. `ppu_pr_authorize.py` reads GitHub state,
 pins head/base/merge SHAs, and rechecks them after queueing so that stale results
-cannot apply to a newer commit. SAIL retains `pull_request_target` without NVIDIA's
-copy-pr-bot or runners. Control code comes from a trusted branch; tested code uses
-the pinned target SHA.
+cannot apply to a newer commit.
+
+Keep `ppu-pr-request.yml` on both `main` and `dev`. It signals PR changes via
+`pull_request` with no checkout or token permissions. The default branch's
+`cicd-ppu.yml` receives `workflow_run` events for same-repository PRs, checks the
+GitHub PR association, and fetches current branches, SHAs, draft state and labels
+from the API. It runs the default branch's control code and consumes no artifacts
+from the notification workflow. For forks, conflicts or missing notifications,
+maintainers can dispatch manually after reviewing the code and resolving conflicts.
 
 ## Retrying and manually testing a PR
 

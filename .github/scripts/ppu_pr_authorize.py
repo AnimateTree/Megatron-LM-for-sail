@@ -135,14 +135,55 @@ def resume_authorization(authorization: dict, api=github_api) -> dict:
     return {**authorization, "run_attempt": attempt}
 
 
+def pr_from_request(event: dict, context: dict, api) -> dict:
+    """Use the notification only to locate a GitHub-associated, same-repo PR."""
+    run = event["workflow_run"]
+    repo = context["repository"]
+    if (
+        context["ref"] != BRANCH
+        or context["workflow_ref"] != f"{repo}/.github/workflows/cicd-ppu.yml@{BRANCH}"
+        or context["sha"] != context["control_sha"]
+        or event["action"] != "completed"
+        or run["event"] != "pull_request"
+        or run["path"] != ".github/workflows/ppu-pr-request.yml"
+        or run["conclusion"] != "success"
+        or run["repository"]["full_name"] != repo
+        or (run.get("head_repository") or {}).get("full_name") != repo
+    ):
+        raise ValueError("Invalid PPU PR notification")
+    # A branch can have multiple PRs. Never authorize from a run title alone.
+    matches = [
+        item for item in run["pull_requests"]
+        if run["display_title"] == f"PPU PR {item['number']}"
+    ]
+    if len(matches) != 1 or not re.fullmatch(r"[1-9][0-9]{0,8}", str(matches[0]["number"])):
+        raise ValueError("Missing or ambiguous PR association")
+    linked = matches[0]
+    number = linked["number"]
+    pr = api(f"pulls/{number}")
+    if (
+        pr["base"]["repo"]["full_name"] != repo
+        or (pr["head"].get("repo") or {}).get("full_name") != repo
+        or pr["base"]["ref"] != linked["base"]["ref"]
+        or pr["head"]["ref"] != run["head_branch"]
+        or full_sha(pr["head"]["sha"]) != full_sha(run["head_sha"])
+        or full_sha(linked["head"]["sha"]) != full_sha(run["head_sha"])
+    ):
+        raise StaleSnapshot("PR changed since the notification")
+    return {"number": number, "pull_request": pr}
+
+
 def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=time.sleep) -> dict:
     repository = context["repository"]
     if context.get("artifact_prefix"):
         raise ValueError("Artifact namespaces are reserved for the trusted sync handoff")
     event_name, ref = context["event_name"], context["ref"]
+    if event_name == "workflow_run":
+        event = pr_from_request(event, context, api)
+    automatic_pr = event_name in ("workflow_run", "pull_request_target")
     base_ref = (
         f"refs/heads/{event['pull_request']['base']['ref']}"
-        if event_name == "pull_request_target"
+        if automatic_pr
         else event.get("merge_group", {}).get("base_ref", ref)
     )
     if not (event_name == "push" and ref.startswith("refs/tags/v")):
@@ -202,7 +243,7 @@ def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=ti
                 raise ValueError("Provide both optional head/base SHAs, or leave both empty")
             if requested_sha:
                 requested_sha, requested_base = full_sha(requested_sha), full_sha(requested_base)
-    elif event_name == "pull_request_target":
+    elif automatic_pr:
         expected_workflow = f"{repository}/.github/workflows/cicd-ppu.yml@{BRANCH}"
         if ref != BRANCH or context["workflow_ref"] != expected_workflow:
             raise ValueError("PR events must use the trusted default main workflow")
@@ -232,7 +273,7 @@ def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=ti
             test_kind="combined", labels=[], functional_policy=policy.event_policy(event_name)
         )
 
-    if not (manual_pr or event_name == "pull_request_target"):
+    if not (manual_pr or automatic_pr):
         return result
     if not re.fullmatch(r"[1-9][0-9]{0,8}", number):
         raise ValueError("Invalid PR number")

@@ -130,10 +130,10 @@ def combined_output(tmp_path, trigger="push", labels=(), **changes):
         "allowed": True,
         "test_kind": "combined",
         "event_name": trigger,
-        "pr_number": 7 if trigger == "pull_request_target" else 0,
+        "pr_number": 7 if trigger in ("workflow_run", "pull_request_target") else 0,
         "labels": list(labels),
         "functional_policy": functional.event_policy(
-            "pr" if trigger == "pull_request_target" else trigger, labels
+            "pr" if trigger in ("workflow_run", "pull_request_target") else trigger, labels
         ),
         **identity,
         "run_id": "123",
@@ -146,9 +146,10 @@ def combined_output(tmp_path, trigger="push", labels=(), **changes):
     return output
 
 
-def test_combine_attaches_verified_functional_plan(tmp_path, monkeypatch):
+@pytest.mark.parametrize("trigger", ["pull_request_target", "workflow_run"])
+def test_combine_attaches_verified_functional_plan(tmp_path, monkeypatch, trigger):
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "outputs"))
-    output = combined_output(tmp_path, "pull_request_target", ("Run tests",))
+    output = combined_output(tmp_path, trigger, ("Run tests",))
     plan = functional.combine(ROOT, ROOT, output)
     top = json.loads((output / "manifest.json").read_text())
     assert top["schema_version"] == 4 and top["test_kind"] == "combined"

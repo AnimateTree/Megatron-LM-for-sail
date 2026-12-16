@@ -14,6 +14,66 @@ from test_ppu_quick import ROOT, auth, ci, context
 BRANCHES = ("main", "dev")
 
 
+def request_event(github):
+    pr = github.pull
+    pr["head"]["ref"] = "feature"
+    return {
+        "action": "completed",
+        "workflow_run": {
+            "event": "pull_request",
+            "path": ".github/workflows/ppu-pr-request.yml",
+            "conclusion": "success",
+            "display_title": "PPU PR 7",
+            "repository": pr["base"]["repo"].copy(),
+            "head_repository": pr["head"]["repo"].copy(),
+            "head_branch": pr["head"]["ref"],
+            "head_sha": pr["head"]["sha"],
+            "pull_requests": [dict(copy.deepcopy(pr), number=7)],
+        },
+    }
+
+
+@pytest.mark.parametrize("branch", BRANCHES)
+def test_notification_reauthorizes_current_pr_and_pins_merge(branch):
+    github = FakeGitHub()
+    github.pull["base"]["ref"] = branch
+    event = request_event(github)
+    github.pull["labels"] = [{"name": "Run functional tests"}]
+    result = auth.authorize(event, {}, context("workflow_run"), github)
+    assert result["allowed"] and not result["manual_pr"]
+    assert result["base_ref"] == f"refs/heads/{branch}"
+    assert result["target_sha"] == github.pull["merge_commit_sha"]
+    assert result["functional_policy"]["functional_scope"] == "L1"
+    config = ci.select_config(event, "workflow_run", {"build": False, "unit_test": False})
+    assert config["trigger_kind"] == "pr" and config["build"] and config["unit_test"]
+    github.pull["draft"] = True
+    assert auth.authorize(event, {}, context("workflow_run"), github)["decision"] == "draft"
+
+
+@pytest.mark.parametrize("change", [
+    {"event": "push"}, {"path": ".github/workflows/other.yml"}, {"conclusion": "failure"},
+    {"head_repository": {"full_name": "other/fork"}}, {"head_sha": "9" * 40},
+    {"head_branch": "another"}, {"pull_requests": []}, {"display_title": "PPU PR 8"},
+])
+def test_notification_rejects_unbound_or_untrusted_runs(change):
+    github = FakeGitHub()
+    event = request_event(github)
+    event["workflow_run"].update(change)
+    with pytest.raises(ValueError):
+        auth.authorize(event, {}, context("workflow_run"), github)
+    assert not github.writes
+
+
+def test_notification_rejects_stale_pr_and_non_default_control():
+    github = FakeGitHub()
+    event = request_event(github)
+    with pytest.raises(ValueError):
+        auth.authorize(event, {}, context("workflow_run", "refs/heads/dev"), github)
+    github.pull["head"]["sha"] = "9" * 40
+    with pytest.raises(auth.StaleSnapshot):
+        auth.authorize(event, {}, context("workflow_run"), github)
+
+
 @pytest.mark.parametrize("branch", BRANCHES)
 def test_manual_dispatch_is_bound_to_its_trusted_workflow(branch):
     ref = f"refs/heads/{branch}"
