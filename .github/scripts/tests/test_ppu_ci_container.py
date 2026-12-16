@@ -35,6 +35,65 @@ PUBLISHED = container.GHCR_IMAGE + '@sha256:' + 'e' * 64
 ARCHIVE_BYTES = b'fixture runtime archive'
 
 
+def project_for_ci(tmp_path, monkeypatch, source):
+    """Run the actual adapter on this branch's project without installing native wheels."""
+    upstream = tmp_path / 'upstream'
+    upstream.mkdir()
+    (upstream / 'pyproject.toml').write_text(source)
+    (upstream / 'uv.lock').write_text('version = 1\n')
+    profile = ROOT / '.github/docker/ppu-dependencies.toml'
+    pins = exporter.tomllib.loads(profile.read_text())['versions']
+    native = {
+        name: SimpleNamespace(version=version, requires=[], metadata=SimpleNamespace(
+            get_all=lambda key: [], get=lambda key: None
+        ))
+        for name, version in pins.items()
+    }
+    monkeypatch.setattr(exporter.md, 'distribution', native.__getitem__)
+    target = tmp_path / 'virtual'
+    exporter.prepare(upstream, profile, target)
+    assert (upstream / 'pyproject.toml').read_text() == source
+    assert (target / 'uv.lock').read_bytes() == (upstream / 'uv.lock').read_bytes()
+    return exporter.tomllib.loads((target / 'pyproject.toml').read_text())
+
+
+def test_ppu_lock_excludes_unused_upstream_roots_and_keeps_training_constraints(tmp_path, monkeypatch):
+    source = (ROOT / 'pyproject.toml').read_text().replace(
+        '[project.optional-dependencies]',
+        '[project.optional-dependencies]\nfuture-inference = ["ai-dynamo==1.7.1", "numpy>=2.1"]',
+    ).replace('[dependency-groups]', '[dependency-groups]\nfuture-docs = ["scipy>=1.13.1"]')
+    project = project_for_ci(tmp_path, monkeypatch, source)
+    upstream = exporter.tomllib.loads((ROOT / 'pyproject.toml').read_text())
+    extras = project['project']['optional-dependencies']
+    assert set(extras) == {'training', 'dev', 'te', 'ssm'}
+    for name in extras:
+        assert extras[name] == upstream['project']['optional-dependencies'][name]
+    assert set(project['dependency-groups']) == {'test', 'testmon', 'build', 'ppu', 'ppu-ci-support'}
+    assert project['tool']['uv']['default-groups'] == []
+    assert 'ai-dynamo' not in project['tool']['uv']['exclude-dependencies']
+    assert 'numpy==1.26.4' in project['tool']['uv']['constraint-dependencies']
+
+
+def test_ppu_lock_follows_includes_and_retains_selected_conflicts(tmp_path, monkeypatch):
+    source = (ROOT / 'pyproject.toml').read_text().replace(
+        '[project.optional-dependencies]',
+        '[project.optional-dependencies]\nshared = ["scipy>=1.13.1"]',
+    ).replace('dev = [', 'dev = ["megatron-core[shared]",', 1)
+    source = source.replace(
+        '[dependency-groups]', '[dependency-groups]\nshared-tests = ["numpy>=2.1"]'
+    ).replace('test = [', 'test = [{include-group = "shared-tests"},', 1)
+    project = project_for_ci(tmp_path, monkeypatch, source)
+    assert project['project']['optional-dependencies']['shared'] == ['scipy>=1.13.1']
+    assert project['dependency-groups']['shared-tests'] == ['numpy>=2.1']
+    assert 'numpy==1.26.4' in project['tool']['uv']['constraint-dependencies']
+
+
+def test_ppu_lock_fails_when_a_selected_extra_disappears(tmp_path, monkeypatch):
+    source = (ROOT / 'pyproject.toml').read_text().replace('dev = [', 'removed-dev = [', 1)
+    with pytest.raises(ValueError, match='Missing selected PPU extra: dev'):
+        project_for_ci(tmp_path, monkeypatch, source)
+
+
 def test_uv_failure_reports_stage_without_echoing_private_details():
     stderr = (
         'No solution found when resolving dependencies for split (private-index)\n'

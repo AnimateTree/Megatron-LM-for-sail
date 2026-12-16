@@ -154,6 +154,44 @@ def selection(profile):
     ]
 
 
+def select_roots(project, profile, requirement, canonical):
+    """Limit universal resolution to the roots actually installed on PPU."""
+    package = project['project']
+    extras = package['optional-dependencies']
+    groups = project['dependency-groups']
+    selected = {'extra': set(), 'group': set()}
+    todo = [('extra', name) for name in profile['tools']['extras']]
+    todo.extend(('group', name) for name in profile['tools']['groups'])
+
+    def follow(entries):
+        for entry in entries:
+            if isinstance(entry, str):
+                dep = requirement(entry)
+                if canonical(dep.name) == canonical(package['name']):
+                    todo.extend(('extra', name) for name in dep.extras)
+            else:
+                todo.append(('group', entry['include-group']))
+
+    follow(package.get('dependencies', []))
+    while todo:
+        kind, name = todo.pop()
+        if name in selected[kind]:
+            continue
+        table = extras if kind == 'extra' else groups
+        if name not in table:
+            raise ValueError(f'Missing selected PPU {kind}: {name}')
+        selected[kind].add(name)
+        follow(table[name])
+
+    for kind, table in (('extra', extras), ('group', groups)):
+        for name in list(table):
+            if name not in selected[kind]:
+                del table[name]
+    # selection() explicitly passes --no-default-groups. Do not leave references
+    # to a removed default group such as linting in the virtual project.
+    project['tool']['uv']['default-groups'] = []
+
+
 def prepare(upstream, profile_path, root=ROOT):
     import tomlkit
     from packaging.requirements import Requirement
@@ -187,6 +225,7 @@ def prepare(upstream, profile_path, root=ROOT):
     groups = project['dependency-groups']
     groups['ppu'] = [f'{name}=={version}' for name, version in pins.items()]
     groups['ppu-ci-support'] = profile['ci']['requirements'] + profile['tools']['requirements']
+    select_roots(project, profile, Requirement, canonical)
     # The excluded CUDA implementations must not introduce alternate package services.
     sources = {
         canonical(n): s
