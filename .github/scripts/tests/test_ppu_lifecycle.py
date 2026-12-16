@@ -548,7 +548,7 @@ def test_manual_draft_takeover_preserves_waiting_status_after_old_cancel(github)
     assert auth.publish_status(draft, "pending", draft["reason"], github) == "published"
     assert not auth.execution_guard(draft, github)
     assert auth.publish_status(previous, "error", "Late cancel", github, cancelled=True) == "stale"
-    assert github.statuses[0]["description"].startswith("Awaiting a ready PR")
+    assert github.statuses[0]["description"].startswith("Draft: mark ready, then post /ci")
     assert github.statuses[0]["target_url"].endswith("/124")
 
 

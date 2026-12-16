@@ -1,4 +1,4 @@
-"""Coverage for pinned dev capture and candidate evidence."""
+"""Coverage for branch-local capture and candidate evidence."""
 
 import json
 import shutil
@@ -31,10 +31,11 @@ def capture_api(path):
 @pytest.mark.parametrize("branch,sha", [("main", CONTROL_SHA), ("dev", BASE_SHA)])
 def test_capture_retry_keeps_the_selected_source(monkeypatch, branch, sha):
     request = {**CAPTURE, "functional_capture_ref": branch, "functional_capture_sha": sha}
-    decision = auth.authorize({}, request, context(), capture_api)
+    ctx = dict(context(ref=f"refs/heads/{branch}"), sha=sha, control_sha=sha)
+    decision = auth.authorize({}, request, ctx, capture_api)
     assert decision["target_sha"] == decision["golden_capture_sha"] == sha
     assert decision["golden_capture_ref"] == branch
-    assert decision["control_sha"] == CONTROL_SHA
+    assert decision["control_sha"] == sha
     assert decision["pr_number"] == 0
     monkeypatch.setenv("GITHUB_RUN_ID", "123")
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
@@ -44,10 +45,23 @@ def test_capture_retry_keeps_the_selected_source(monkeypatch, branch, sha):
     monkeypatch.setenv("GITHUB_TRIGGERING_ACTOR", "maintainer")
     resumed = auth.resume_authorization(decision, capture_api)
     assert auth.execution_guard(resumed, capture_api)
-    retried = auth.authorize({}, request, {**context(), "run_attempt": "2"}, capture_api)
+    retried = auth.authorize({}, request, {**ctx, "run_attempt": "2"}, capture_api)
     assert retried["target_sha"] == sha and retried["run_attempt"] == 2
-    with pytest.raises(ValueError, match="current trusted main and source"):
-        auth.authorize({}, {**request, "functional_capture_sha": "d" * 40}, context(), capture_api)
+    with pytest.raises(ValueError, match="current SHA"):
+        auth.authorize({}, {**request, "functional_capture_sha": "d" * 40}, ctx, capture_api)
+    assert not auth.execution_guard(resumed, lambda path: {"object": {"sha": "e" * 40}})
+    assert not auth.execution_guard(dict(resumed, control_sha="d" * 40), capture_api)
+
+
+@pytest.mark.parametrize("branch,other", [("main", "dev"), ("dev", "main")])
+def test_capture_rejects_cross_branch_workflows(branch, other):
+    with pytest.raises(ValueError, match="same branch"):
+        auth.authorize(
+            {},
+            {**CAPTURE, "functional_capture_ref": other},
+            context(ref=f"refs/heads/{branch}"),
+            capture_api,
+        )
 
 
 @pytest.mark.parametrize(
@@ -65,30 +79,39 @@ def test_capture_retry_keeps_the_selected_source(monkeypatch, branch, sha):
     ],
 )
 def test_capture_rejects_other_admission_routes_and_partial_work(changes):
+    ctx = dict(context(ref=DEV_REF), sha=BASE_SHA, control_sha=BASE_SHA)
     with pytest.raises(ValueError):
-        auth.authorize({}, {**CAPTURE, **changes}, context(), capture_api)
-    with pytest.raises(ValueError, match="trusted main"):
-        auth.authorize({}, CAPTURE, context(ref=DEV_REF), capture_api)
+        auth.authorize({}, {**CAPTURE, **changes}, ctx, capture_api)
 
 
-def test_capture_uses_main_selection_and_dev_config_without_dev_goldens(tmp_path):
+def test_first_capture_requires_explicit_active_case(tmp_path):
     ordinary = functional.select_config({"functional_mode": "regression", "functional_scope": "L0"})
-    expected = functional.catalogue(ROOT, ROOT, ordinary)["functional"]
+    cases = list(functional.catalogue(ROOT, ROOT, ordinary)["functional"].values())
     tokenizer_sources = Path("megatron/core/tokenizers")
     shutil.copytree(ROOT / tokenizer_sources, tmp_path / tokenizer_sources)
-    for case in expected.values():
-        for key in ("config_path", "training_script"):
+    for case in cases:
+        for key in ("config_path", "training_script", "recipe_path"):
             relative = Path(case[key])
             (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / relative, tmp_path / relative)
-    captures = functional.catalogue(tmp_path, ROOT, functional.select_config(CAPTURE))["functional"]
-    assert [row["name"] for row in captures.values()] == [row["name"] for row in expected.values()]
-    for row in captures.values():
-        assert row["observation"] == "golden_capture"
-        assert row["effective_train_iters"] == row["train_iters"]
-        assert row["golden_sha256"] is None
-        assert not (tmp_path / row["golden_path"]).exists()
-    with pytest.raises(ValueError, match="baseline inventory is empty"):
+    parser = Path("tests/test_utils/python_scripts/recipe_parser.py")
+    (tmp_path / parser).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ROOT / parser, tmp_path / parser)
+    existing, new = cases[:2]
+    golden = existing["golden_path"]
+    shutil.copyfile(ROOT / golden, tmp_path / golden)
+    batch = functional.catalogue(tmp_path, tmp_path, functional.select_config(CAPTURE))
+    assert [row["name"] for row in batch["functional"].values()] == [existing["name"]]
+    assert new["name"] in {row["name"] for row in batch["coverage"]["ignored_missing_golden"]}
+    request = functional.select_config({**CAPTURE, "functional_cases": new["name"]})
+    plan = functional.catalogue(tmp_path, tmp_path, request)
+    (row,) = plan["functional"].values()
+    assert row["name"] == new["name"]
+    assert row["observation"] == "golden_capture"
+    assert row["effective_train_iters"] == row["train_iters"]
+    assert row["golden_sha256"] is None
+    assert not (tmp_path / row["golden_path"]).exists()
+    with pytest.raises(ValueError, match="missing from the target"):
         functional.catalogue(tmp_path, ROOT, ordinary)
 
 

@@ -468,8 +468,7 @@ def describe_case(root: Path, name: str, specs: list, config: dict) -> dict:
         "upstream_nodes": spec.get("nodes"),
         "upstream_gpus": spec.get("gpus"),
         "recipe_path": spec["recipe_path"],
-        # Capture selects from main; the pinned source checkout supplies the executable and config.
-        "recipe_sha256": None if capture else sha256(safe_file(root, spec["recipe_path"])),
+        "recipe_sha256": sha256(safe_file(root, spec["recipe_path"])),
         "scopes": sorted({row["scope"] for row in specs}),
         "cadence": sorted({cadence for row in specs for cadence in row["cadence"]}),
         "training_script": entries[0],
@@ -505,8 +504,7 @@ def describe_case(root: Path, name: str, specs: list, config: dict) -> dict:
 
 def catalogue(root: Path, control: Path, config: dict) -> dict:
     capture = bool(config.get("golden_capture_sha"))
-    reference = control if capture else root
-    files = baseline_inventory(reference)
+    files = baseline_inventory(root)
     names = sorted({str(Path(path).parent) for path in files})
     rows = load_recipes(control)
     tokenizer_sources = hf.load_sources(control)
@@ -543,8 +541,9 @@ def catalogue(root: Path, control: Path, config: dict) -> dict:
             outside.append(name)
             continue
         has_config = (root / model_config_path(name)).is_file()
-        has_golden = (reference / BASELINES / name / f"golden_values_dev_{PLATFORM}.json").is_file()
-        if not has_golden:
+        has_golden = (root / BASELINES / name / f"golden_values_dev_{PLATFORM}.json").is_file()
+        # Only an explicit capture may bootstrap an active recipe without a baseline.
+        if not has_golden and not (capture and name in requested):
             if (requested == ["all"] or name in requested) and (
                 control / BASELINES / name / f"golden_values_dev_{PLATFORM}.json"
             ).is_file():
@@ -579,10 +578,12 @@ def catalogue(root: Path, control: Path, config: dict) -> dict:
             raise ValueError(
                 f"Requested cases outside active selected scope: {sorted(unavailable)}"
             )
+    if capture and requested != ["all"] and skipped:
+        raise ValueError(f"Requested golden capture includes skipped cases: {skipped}")
     if not selected and skipped:
         raise ValueError(f"No runnable functional cases; explicitly skipped: {skipped}")
     if not selected or len(selected) > 256:
-        raise ValueError("Functional execution set must contain 1..256 cases with PPU goldens")
+        raise ValueError("Functional execution set must contain 1..256 eligible cases")
     return {
         "functional": selected,
         "coverage": {
@@ -626,7 +627,9 @@ def build_manifest(root: Path, control: Path, config: dict, identity: dict) -> d
     for key in ("target_sha", "control_sha"):
         if not re.fullmatch(r"[0-9a-f]{40}", str(identity.get(key, ""))):
             raise ValueError(f"Invalid functional identity: {key}")
-    if config.get("golden_capture_sha") not in (None, identity["target_sha"]):
+    if config.get("golden_capture_sha") and not (
+        config["golden_capture_sha"] == identity["target_sha"] == identity["control_sha"]
+    ):
         raise ValueError("Golden capture target differs from the authorized source SHA")
     positive(identity.get("run_id"), "run_id", 10**18)
     positive(identity.get("run_attempt"), "run_attempt", 10**9)
@@ -658,7 +661,7 @@ def build_manifest(root: Path, control: Path, config: dict, identity: dict) -> d
         )
     ]
     recipes = sorted({case["recipe_path"] for case in manifest["functional"].values()})
-    source_files = protected if config.get("golden_capture_sha") else protected + recipes
+    source_files = protected + recipes
     manifest["source_files"] = {name: sha256(safe_file(root, name)) for name in source_files}
     manifest["control_files"] = {
         name: sha256(safe_file(control, name)) for name in protected + recipes

@@ -16,11 +16,10 @@ flowchart TD
     Q -->|是| X[豁免设备测试]
     Q -->|否| C[ppu-execute：读取 recipe，生成计划]
     C --> D[CPU：资产预检查]
-    C --> E[CPU：构建与校验 runtime bundle]
+    D --> E[CPU：构建与校验 runtime bundle]
     E --> B[Bundle 落 NAS；单卡 PPU 环境验证]
     B --> U[SAIL Pod：UT]
     U -->|通过| F[SAIL Pod：上游 FT 驱动与比较器]
-    D --> F
     F --> R[汇总结果并更新状态]
 ```
 
@@ -32,7 +31,7 @@ flowchart TD
   自动 combined 路径先 UT 后 FT，共用 runtime bundle；任一失败则组合失败。
 - 手动 `cicd-ppu.yml` 支持单 UT bucket、FT assets 或 regression。assets 不训练；
   release tag 当前只执行 UT。手动诊断使用受信任的 main/dev 分支。
-- `ppu-control-tests.yml` 是独立的 CPU 脚本回归，只在相关路径 PR 或手动运行时执行，
+- `ppu-control-tests.yml` 是独立的 CPU 脚本回归，覆盖相关路径 PR（包括 `pyproject.toml` 和 `uv.lock`）及手动运行，
   不是每次 Build/UT/FT 的前置 job，也不消耗 PPU。
 
 `ppu_policy.py` 集中维护规则；`ppu_pr_authorize.py` 读取 GitHub 状态、固定 head/base/merge SHA，
@@ -40,7 +39,7 @@ flowchart TD
 
 ## PR 评论触发
 
-在本仓库待评审的 PR 下单独发一行顶层评论，将示例替换成当前 head 的完整 SHA。
+先处理合并冲突和已有的 CPU 检查，再将本仓库 PR 转为 Ready。由维护者单独发一行顶层评论，将示例替换成当前 head 的完整 SHA。
 
 ```text
 /ci 0123456789abcdef0123456789abcdef01234567
@@ -160,12 +159,20 @@ UT 单 bucket 使用 `test_kind=unit scope=full suite_family=nvidia-dev unit_buc
 检查 UT `failed=0`；FT 检查 `numerical_validation=true`、`numeric_passed=1`、`numeric_failed=0`。
 CPU 回归、assets 成功和镜像缓存命中都不代表训练精度或性能已验收。
 
-采集 M890 golden 时，从 `main` 手动调度 `test_kind=functional`、`functional_mode=regression`，
-选择 `functional_capture_ref=main` 或 `dev`，并用 `functional_capture_sha` 填写该分支的当前完整 SHA。
-`functional_scope=all` 复用 `main` 的全量名单，`L0` 可用于试跑。用例按所选 SHA 的训练配置执行，
-恢复类用例检查恢复后的完整步数，并做两阶段数值比较。`ppu-m890-goldens` 产物包含候选值及分支和 SHA，
-审核后通过普通 PR 纳入对应分支。
+### 采集 M890 Golden
 
-失败先按 authorize / configure / assets / runtime-environment / UT / FT 定位；保留日志与对应 SHA。
+在 Actions 的 `cicd-ppu.yml` 中选择目标分支 `main` 或 `dev`，将 `functional_capture_ref` 设为同一分支，
+`functional_capture_sha` 填写该分支当前的完整 SHA。采集只接受有写权限的用户手动调度。
+原先从 main 调度 dev 的命令需改用 `--ref dev`。如果分支在排队时前进，用新 SHA 重新发起采集。
+
+使用 `test_kind=functional`、`functional_mode=regression`、`functional_repeat=1` 和
+`functional_scope=L0` 或 `all`。默认批量采集只选本分支已有基准的可运行用例。
+新用例须先有本分支启用的 recipe 和配置，再通过 `functional_cases=model/case` 明确指定。
+恢复类用例还会检查恢复后的完整步数和两阶段数值。
+
+下载 `ppu-m890-goldens`，核对 `provenance.json` 的来源分支、SHA、用例和 `complete`。
+采集成功只代表候选值通过完整性检查。审核差异后，单独向来源分支提交 Golden PR。
+
+运行摘要列出目标与控制提交、各阶段结果。先检查第一个失败的阶段，跳过的阶段没有执行。
 仅已识别的基础设施故障允许在 case 剩余预算内重试；数值失败不靠重试或修改 golden 消除。
 历史调试记录查 Git 历史和 Actions，不在这份维护说明中累积运行日志。

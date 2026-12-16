@@ -42,6 +42,8 @@ on:
         value: ${{ jobs.configure.outputs.threshold_percent }}
       functional_label:
         value: ${{ jobs.configure.outputs.functional_label }}
+      failed_stage:
+        value: ${{ jobs.result.outputs.failed_stage }}
       execution_success:
         value: ${{ jobs.result.outputs.execution_success }}
 permissions:
@@ -191,7 +193,7 @@ jobs:
     if: >-
       always() && !cancelled() && needs.configure.result == 'success' &&
       needs.configure.outputs.build == 'true' &&
-      (needs.configure.outputs.test_kind != 'functional' || needs.functional-assets.result == 'success')
+      (needs.configure.outputs.test_kind == 'unit' || needs.functional-assets.result == 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -518,10 +520,11 @@ jobs:
       target_sha: ${{ needs.configure.outputs.target_sha }}
       control_sha: ${{ needs.configure.outputs.control_sha }}
   result:
-    needs: [configure, functional-assets, admit-build, build, unit-tests, functional-tests]
+    needs: [configure, functional-assets, admit-build, runtime-environment, build, unit-tests, functional-tests]
     if: always() && !cancelled() && inputs.allowed
     runs-on: ubuntu-latest
     outputs:
+      failed_stage: ${{ steps.result.outputs.failed_stage }}
       execution_success: ${{ steps.result.outputs.execution_success }}
     steps:
       - id: result
@@ -536,7 +539,34 @@ jobs:
           ASSETS_RESULT: ${{ needs.functional-assets.result }}
           FUNCTIONAL_SUCCESS: ${{ needs.configure.result == 'success' && needs.functional-assets.result == 'success' && needs.admit-build.result == 'success' && needs.build.result == 'success' && needs.functional-tests.result == 'success' }}
           UT_RESULT: ${{ needs.unit-tests.result }}
+          ADMISSION_RESULT: ${{ needs.admit-build.result }}
+          RUNTIME_RESULT: ${{ needs.runtime-environment.result }}
+          FT_RESULT: ${{ needs.functional-tests.result }}
+          TARGET_SHA: ${{ inputs.target_sha }}
+          CONTROL_SHA: ${{ inputs.control_sha }}
+          ARTIFACT_PREFIX: ${{ inputs.artifact_prefix }}
         run: |
+          failed_stage=""
+          stage() {
+            printf '| %s | %s |\n' "$1" "$2"
+            if [[ "$2" == failure && -z "$failed_stage" ]]; then
+              failed_stage="$1"
+            fi
+          }
+          {
+            printf '## %sPPU execution\n\n' "$ARTIFACT_PREFIX"
+            printf 'Target `%s` · Control `%s`\n\n' "$TARGET_SHA" "$CONTROL_SHA"
+            printf '| Stage | Result |\n|---|---|\n'
+            stage configure "$CONFIGURE_RESULT"
+            stage functional-assets "$ASSETS_RESULT"
+            stage admit-build "$ADMISSION_RESULT"
+            stage runtime-environment "$RUNTIME_RESULT"
+            stage build "$BUILD_RESULT"
+            stage unit-tests "$UT_RESULT"
+            stage functional-tests "$FT_RESULT"
+            printf '\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+          printf 'failed_stage=%s\n' "$failed_stage" >> "$GITHUB_OUTPUT"
           if [[ "$TEST_KIND" == combined ]]; then
             # Combined runs require both UT and functional tests to pass.
             ut_ok=false

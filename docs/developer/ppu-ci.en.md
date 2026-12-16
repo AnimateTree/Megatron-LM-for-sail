@@ -17,11 +17,10 @@ flowchart TD
     Q -->|Yes| X[Skip device tests]
     Q -->|No| C[ppu-execute: read recipes and plan]
     C --> D[CPU: asset preflight]
-    C --> E[CPU: build and verify runtime bundle]
+    D --> E[CPU: build and verify runtime bundle]
     E --> B[Stage bundle on NAS; validate on one PPU]
     B --> U[SAIL Pod: UT]
     U -->|Pass| F[SAIL Pod: upstream FT driver and comparators]
-    D --> F
     F --> R[Aggregate results and update status]
 ```
 
@@ -38,8 +37,8 @@ flowchart TD
 - Manual `cicd-ppu.yml` dispatch supports a single UT bucket, FT assets, or FT
   regression. Assets mode does not train; release tags currently run UT only.
   Manual diagnostics use the trusted main/dev branches.
-- `ppu-control-tests.yml` runs CPU script regressions for relevant PR paths or
-  manual dispatch. It is independent of Build/UT/FT and does not consume PPUs.
+- `ppu-control-tests.yml` runs CPU script regressions on relevant PR changes
+  (including `pyproject.toml` and `uv.lock`) or manual dispatch. It is independent of Build/UT/FT and does not consume PPUs.
 
 `ppu_policy.py` owns the shared policy. `ppu_pr_authorize.py` reads GitHub state,
 pins head/base/merge SHAs, and rechecks them after queueing so that stale results
@@ -47,8 +46,9 @@ cannot apply to a newer commit.
 
 ## Requesting PPU checks on a PR
 
-Post a new top-level comment on a ready PR from this repository. Replace the
-example with the full current head SHA.
+Resolve conflicts and review any automatic CPU checks before marking a same-repository
+PR ready. A maintainer can then post a new top-level comment. Replace the example
+with the full current head SHA.
 
 ```text
 /ci 0123456789abcdef0123456789abcdef01234567
@@ -175,6 +175,23 @@ windows and supported metrics. The adapter records input digests and results;
 aggregation checks result binding, repetitions, and execution completeness without
 rerunning numerical comparison or checking out the tested source.
 
+### Capture M890 golden candidates
+
+Dispatch `cicd-ppu.yml` with write access on the target branch (`main` or `dev`).
+Set `functional_capture_ref` to that same branch and `functional_capture_sha` to
+its current full SHA. For dev, change existing commands to `--ref dev`. If the
+branch advances while waiting, start a new capture on the updated SHA.
+
+Set `test_kind=functional`, `functional_mode=regression`, `functional_repeat=1` and
+`functional_scope=L0` or `all`. Batch capture selects eligible cases with existing
+references on that branch. For a first capture, explicitly name an active recipe
+with a supported configuration in `functional_cases=model/case`. Resume cases must
+also pass step coverage and two-phase comparison.
+
+Download `ppu-m890-goldens` and check the source branch, SHA, cases and `complete`
+in `provenance.json`. Capture checks candidate integrity. Review the differences
+and propose the new references in a separate PR against the source branch.
+
 ## Minimum validation
 
 Install the dependencies declared in `ppu-control-tests.yml` in a Python 3.12 CPU
@@ -202,8 +219,8 @@ Check UT `failed=0`; for FT, check `numerical_validation=true`, `numeric_passed=
 and `numeric_failed=0`. CPU regressions, asset checks, and cache hits do not establish
 training accuracy or performance acceptance.
 
-Locate failures by stage: authorize / configure / assets / runtime-environment /
-UT / FT. Retain logs and the corresponding SHA. Retry only identified infrastructure
+The execution summary lists the target and control commits and each stage's result.
+Start with the first failed stage. Skipped stages did not run. Retry only identified infrastructure
 failures within the remaining case budget; do not hide numerical failures with
 retries or golden changes. Keep historical debugging records in Git and Actions
 rather than accumulating run logs in this maintenance guide.

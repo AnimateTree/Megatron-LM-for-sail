@@ -227,6 +227,47 @@ def test_combined_functional_job_requires_successful_unit_tests():
     }
 
 
+@pytest.mark.parametrize(
+    "failure", ["", "functional-assets", "runtime-environment", "unit-tests", "functional-tests"]
+)
+def test_combined_summary_reports_failure_and_preserves_gate(tmp_path, failure):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ppu-execute.yml").read_text())
+    script = workflow["jobs"]["result"]["steps"][0]["run"]
+    summary, outputs = tmp_path / "summary", tmp_path / "outputs"
+    stages = {
+        "configure": "CONFIGURE_RESULT",
+        "functional-assets": "ASSETS_RESULT",
+        "admit-build": "ADMISSION_RESULT",
+        "runtime-environment": "RUNTIME_RESULT",
+        "build": "BUILD_RESULT",
+        "unit-tests": "UT_RESULT",
+        "functional-tests": "FT_RESULT",
+    }
+    env = {
+        "GITHUB_STEP_SUMMARY": str(summary),
+        "GITHUB_OUTPUT": str(outputs),
+        "UT_ENABLED": "true",
+        "TEST_KIND": "combined",
+        "FUNCTIONAL_SUCCESS": "false" if failure else "true",
+        "TARGET_SHA": "a" * 40,
+        "CONTROL_SHA": "b" * 40,
+        "ARTIFACT_PREFIX": "sync-dev-",
+    }
+    outcome = "success"
+    for stage, key in stages.items():
+        env[key] = "failure" if stage == failure else outcome
+        if stage == failure:
+            outcome = "skipped"
+    run = subprocess.run(["bash", "-eo", "pipefail", "-c", script], env=env)
+    assert run.returncode == int(bool(failure))
+    assert outputs.read_text().splitlines() == [
+        f"failed_stage={failure}",
+        f"execution_success={str(not failure).lower()}",
+    ]
+    for stage, key in stages.items():
+        assert f"| {stage} | {env[key]} |" in summary.read_text()
+
+
 @pytest.mark.parametrize("branch", BRANCHES)
 @pytest.mark.parametrize("kind", ["smoke", "combined"])
 def test_manual_dispatch_cannot_request_a_test_only_combined_route(branch, kind):
