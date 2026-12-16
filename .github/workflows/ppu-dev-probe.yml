@@ -1,0 +1,13 @@
+name: Dev PPU relay rehearsal
+on:
+  pull_request:
+    branches: [dev]
+    types: [synchronize]
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+jobs:
+  request:
+    if: github.repository == 'flytiger-eco/Megatron-LM-for-sail' && github.event.number == 117 && github.event.pull_request.draft && github.head_ref == 'feat/dev-ppu-ci'
+    uses: flytiger-eco/Megatron-LM-for-sail/.github/workflows/ppu-dev-probe-target.yml@feat/dev-ppu-ci
