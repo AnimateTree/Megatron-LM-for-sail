@@ -1,0 +1,38 @@
+# Linux/Python 3.12 PPU SDK 2.2.0 adaptation of the target revision's uv environment.
+[versions]
+torch = "2.13.0+v0.1.0.ppu2.2.0"
+torchvision = "0.28.0+v0.1.0.ppu2.2.0"
+triton = "3.7.0+v0.1.0.ppu2.2.0"
+transformer-engine = "2.16+v0.1.0.ppu2.2.0"
+flash-attn = "2.8.2+v0.2.0.ppu2.2.0"
+apex = "24.4.1+v0.1.0.ppu2.2.0"
+mamba-ssm = "2.3.1+v0.1.0.ppu2.2.0"
+causal-conv1d = "1.7.0+v0.1.0.ppu2.2.0"
+fla-core = "0.4.1+v0.1.0.ppu2.2.0"
+flash-linear-attention = "0.4.1+v0.1.0.ppu2.2.0"
+pla = "1.0.0+v0.1.0.ppu2.2.0"
+
+[adaptation]
+# CUDA implementations without a PPU equivalent in this image.
+# uv also locks unselected extras. inference-disagg pulls ai-dynamo 1.7.1
+# and aisim 0.14.0, which requires NumPy >=2.1 and SciPy >=1.13.1.
+exclude = ["ai-dynamo", "deep-gemm", "flash-attn-4", "flashinfer-python", "flashinfer-jit-cache", "flashinfer-jit-cache-sm80", "flashinfer-jit-cache-sm89", "flashinfer-jit-cache-sm90a", "flashinfer-jit-cache-sm100a", "flashinfer-jit-cache-sm103a", "flashinfer-jit-cache-sm110a", "flashinfer-jit-cache-sm120f", "flashinfer-jit-cache-sm121a", "nvidia-cudnn-frontend", "nvidia-mathdx", "fast-hadamard-transform", "flash-mla", "torch-memory-saver", "nvshmem4py-cu13", "cupy-cuda13x", "tilelang"]
+# The SDK's existing compiled NumPy consumers use the NumPy 1 ABI.
+constraints = ["numpy==1.26.4", "scipy==1.11.3", "scikit-learn==1.3.2"]
+ppu-index = "https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple"
+pypi-index = "https://pypi.org/simple"
+proxy-artifact-base = "https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/packages/packages/"
+
+[ci]
+# Existing PPU CI tools missing from the selected community extras/groups.
+requirements = ["aiobotocore", "boto3", "google-api-python-client>=2", "pyzmq", "scikit-learn", "pytest-timeout", "google-crc32c", "wheel", "pybind11"]
+# dev uses multi-storage-client~=0.50 and FileLock 3. Keep the target's constraints.
+constraints = []
+
+[tools]
+requirements = ["uv==0.13.12", "tomlkit==0.13.3", "pip"]
+extras = ["dev", "training", "te", "ssm"]
+groups = ["test", "testmon", "build", "ppu", "ppu-ci-support"]
+# Bootstrap the proxy-capable uv binary from a mirror of the official PyPI wheel.
+# The runtime uv package is subsequently installed from the adapted lock.
+uv-bootstrap = "uv @ https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/packages/packages/a7/96/b45e5b4fe983d24d331b0466184ac7047d2498e666731606322408f5cf09/uv-0.13.12-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl#sha256=b474962e22ab0a1ee00921698763df427e944c166e27b0699c7f87db4dc80f7a"

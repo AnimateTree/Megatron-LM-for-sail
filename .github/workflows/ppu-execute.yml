@@ -1,0 +1,575 @@
+name: PPU Execute
+on:
+  workflow_call:
+    secrets:
+      PPU_HOST_VOLUMES:
+        required: false
+      PPU_CPU_RUN_ROOT:
+        required: false
+      PPU_POD_RUN_ROOT:
+        required: false
+      PPU_CPU_ASSETS_ROOT:
+        required: false
+      PPU_POD_ASSETS_ROOT:
+        required: false
+    inputs:
+      artifact_prefix:
+        description: Isolate artifacts and NAS output for main and dev in one synchronization run
+        type: string
+        default: ''
+      allowed:
+        type: boolean
+        required: true
+      target_sha:
+        type: string
+        required: true
+      control_sha:
+        type: string
+        required: true
+      manual_pr:
+        type: boolean
+        default: false
+      request_inputs:
+        type: string
+        required: true
+      control_image:
+        type: string
+        required: true
+    outputs:
+      scope:
+        value: ${{ jobs.configure.outputs.scope }}
+      threshold_percent:
+        value: ${{ jobs.configure.outputs.threshold_percent }}
+      functional_label:
+        value: ${{ jobs.configure.outputs.functional_label }}
+      execution_success:
+        value: ${{ jobs.result.outputs.execution_success }}
+permissions:
+  contents: read
+  packages: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  lifecycle:
+    if: ${{ !inputs.allowed }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo 'PR lifecycle updated; PPU execution is not authorized.'
+  configure:
+    if: inputs.allowed
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ inputs.control_image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+      packages: read
+    outputs:
+      config: ${{ steps.config.outputs.config }}
+      build: ${{ steps.config.outputs.build }}
+      unit_test: ${{ steps.config.outputs.unit_test }}
+      unit_matrix: ${{ steps.config.outputs.unit_matrix }}
+      scope: ${{ steps.config.outputs.scope }}
+      threshold_percent: ${{ steps.config.outputs.threshold_percent }}
+      suite_family: ${{ steps.config.outputs.suite_family }}
+      test_kind: ${{ steps.config.outputs.test_kind }}
+      functional_mode: ${{ steps.config.outputs.functional_mode }}
+      functional_matrix: ${{ steps.config.outputs.functional_matrix }}
+      functional_label: ${{ steps.config.outputs.functional_label }}
+      target_sha: ${{ inputs.target_sha }}
+      control_sha: ${{ inputs.control_sha }}
+      manual_pr: ${{ inputs.manual_pr }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.control_sha }}
+          path: control
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_prefix }}ppu-authorization
+          path: .ppu-ci
+      - name: Verify current PR ownership before configuration
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I control/.github/scripts/ppu_pr_authorize.py guard
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_sha }}
+          path: source
+          persist-credentials: false
+      - id: config
+        env:
+          PPU_INPUTS: ${{ inputs.request_inputs }}
+          PPU_SOURCE_ROOT: ${{ github.workspace }}/source
+          PPU_CONTROL_ROOT: ${{ github.workspace }}/control
+          PPU_DEFAULTS: >-
+            {"build":"${{ vars.PPU_BUILD || 'yes' }}","unit_test":"${{ vars.PPU_UNIT_TEST || 'yes' }}",
+            "repeat":"${{ vars.PPU_UNIT_TEST_REPEAT || '1' }}","timeout":"${{ vars.PPU_UNIT_TEST_TIMEOUT || '30' }}"}
+        run: |
+          test_kind=$(python3 -c 'import json; print(json.load(open(".ppu-ci/authorization.json")).get("test_kind", "unit"))')
+          if [[ "$test_kind" == functional ]]; then
+            python3 -I control/.github/scripts/ppu_functional.py configure
+            cp control/.github/scripts/ppu_functional*.py .ppu-ci/control/
+            cp control/.github/scripts/ppu_functional_run.sh .ppu-ci/control/
+          else
+            python3 -I control/.github/scripts/ppu_ci.py configure
+            if [[ "$test_kind" == combined ]] &&
+              python3 -c 'import json; raise SystemExit(json.load(open(".ppu-ci/manifest.json"))["config"]["build"] is not True)'; then
+              # Automatic triggers append the functional plan to the UT manifest; both share one Build.
+              python3 -I control/.github/scripts/ppu_functional.py combine
+              cp control/.github/scripts/ppu_functional*.py .ppu-ci/control/
+              cp control/.github/scripts/ppu_functional_run.sh .ppu-ci/control/
+            else
+              echo 'test_kind=unit' >> "$GITHUB_OUTPUT"
+            fi
+          fi
+          cp control/.github/scripts/{ppu_ci.py,ppu_policy.py,ppu_ci_build.sh,ppu_ci_run.sh,ppu_pytest_policy.py,ppu_ci_paths.py,ppu_ci_export.py,ppu_ci_container.py,ppu_functional_environment.py} .ppu-ci/control/
+      - name: Export checked public evidence
+        id: public-configure-131
+        env:
+          EXPORT_SOURCE: .ppu-ci/
+        run: 'python3 -I .ppu-ci/control/ppu_ci_export.py --source "$EXPORT_SOURCE" --destination .ppu-public/configure-131 --kind evidence'
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.public-configure-131.outcome == 'success' }}
+        with:
+          overwrite: true
+          name: ${{ inputs.artifact_prefix }}ppu-plan
+          path: .ppu-public/configure-131/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+  functional-assets:
+    needs: configure
+    if: contains(fromJSON('["functional","combined"]'), needs.configure.outputs.test_kind)
+    runs-on: k8s-runner-group-cpu-flytiger
+    environment: ppu-ci
+    timeout-minutes: 15
+    container:
+      image: ${{ inputs.control_image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_prefix }}ppu-plan
+          path: .ppu-ci
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.control_sha }}
+          path: control
+          persist-credentials: false
+      - name: Read-only NAS asset preflight (no PPU requested)
+        env:
+          PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+          PPU_CPU_ASSETS_ROOT: ${{ secrets.PPU_CPU_ASSETS_ROOT }}
+          PPU_POD_ASSETS_ROOT: ${{ secrets.PPU_POD_ASSETS_ROOT }}
+        run: |
+          python3 -I .ppu-ci/control/ppu_ci_paths.py assets
+          python3 -I .ppu-ci/control/ppu_functional.py assets --output .ppu-ci --location cpu
+      - name: Export checked public evidence
+        id: public-functional-assets-166
+        if: ${{ always() && !cancelled() }}
+        env:
+          PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+          PPU_CPU_ASSETS_ROOT: ${{ secrets.PPU_CPU_ASSETS_ROOT }}
+          PPU_POD_ASSETS_ROOT: ${{ secrets.PPU_POD_ASSETS_ROOT }}
+          EXPORT_SOURCE: .ppu-ci/assets-report.json
+        run: 'python3 -I .ppu-ci/control/ppu_ci_export.py --source "$EXPORT_SOURCE" --destination .ppu-public/functional-assets-166 --kind evidence'
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.public-functional-assets-166.outcome == 'success' }}
+        with:
+          overwrite: true
+          name: ${{ inputs.artifact_prefix }}ppu-functional-assets
+          path: .ppu-public/functional-assets-166/
+          if-no-files-found: error
+          retention-days: 7
+  admit-build:
+    needs: [configure, functional-assets]
+    if: >-
+      always() && !cancelled() && needs.configure.result == 'success' &&
+      needs.configure.outputs.build == 'true' &&
+      (needs.configure.outputs.test_kind != 'functional' || needs.functional-assets.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+      packages: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_prefix }}ppu-authorization
+          path: .ppu-ci
+      - name: Verify current PR ownership before requesting PPU
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .ppu-ci/control/ppu_pr_authorize.py guard
+  runtime-environment:
+    needs: [configure, admit-build]
+    if: >-
+      always() && !cancelled() && needs.configure.result == 'success' &&
+      needs.admit-build.result == 'success' && needs.configure.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    environment: ppu-ci
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+      packages: write
+    outputs:
+      environment_digest: ${{ steps.runtime.outputs.environment_digest }}
+      runtime_image_digest: ${{ steps.runtime.outputs.runtime_image_digest }}
+      base_image_digest: ${{ steps.runtime.outputs.base_image_digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.control_sha }}
+          path: control
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_prefix }}ppu-authorization
+          path: .ppu-ci
+      - name: Revalidate authorization before accessing build cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I control/.github/scripts/ppu_pr_authorize.py guard
+      - name: Check out source under test
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_sha }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+          submodules: recursive
+      - name: Wait after checkout failure
+        if: steps.checkout.outcome == 'failure'
+        shell: bash
+        run: sleep 15
+      - name: Retry source checkout (final attempt)
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_sha }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+          submodules: recursive
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - name: Check CPU builder and resolve immutable PPU base image
+        id: identity
+        run: >-
+          python3 -I control/.github/scripts/ppu_ci_container.py fingerprint
+          --control-root control --control-sha '${{ inputs.control_sha }}'
+          --source-root source --target-sha '${{ inputs.target_sha }}'
+      - name: Login to GHCR for the dependency cache
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Read authorized cache scope
+        id: cache-scope
+        run: |
+          jq -r '
+            "base_ref=\(.base_ref)", "pr_number=\(.pr_number)",
+            "write_baseline=\(.pr_number == 0
+              and (.event_name == "push" or .event_name == "workflow_dispatch")
+              and (.sync_request == null or .sync_request.source_ref == .sync_request.target_branch))"
+          ' .ppu-ci/authorization.json >> "$GITHUB_OUTPUT"
+      - name: Select dependency cache
+        id: cache
+        uses: ./control/.github/actions/ppu-build-cache
+        with:
+          key: ${{ steps.identity.outputs.cache_key }}
+          base-ref: ${{ steps.cache-scope.outputs.base_ref }}
+          pr-number: ${{ steps.cache-scope.outputs.pr_number }}
+          write-baseline: ${{ steps.cache-scope.outputs.write_baseline }}
+      - name: Build and offline-verify the runtime bundle on CPU
+        id: runtime
+        run: >-
+          python3 -I control/.github/scripts/ppu_ci_container.py build-runtime
+          --control-root control --control-sha '${{ inputs.control_sha }}'
+          --source-root source --target-sha '${{ inputs.target_sha }}'
+          --image-digest '${{ steps.identity.outputs.image_digest }}'
+          --output "$RUNNER_TEMP/ppu-runtime-export"
+          --cache-from '${{ steps.cache.outputs.cache-from }}'
+          --cache-to '${{ steps.cache.outputs.cache-to }}'
+      - name: Revalidate authorization before uploading the runtime bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I control/.github/scripts/ppu_pr_authorize.py guard
+      - uses: actions/upload-artifact@v4
+        with:
+          overwrite: true
+          name: ${{ inputs.artifact_prefix }}ppu-runtime-environment
+          path: ${{ runner.temp }}/ppu-runtime-export/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+  build:
+    needs: [configure, admit-build, runtime-environment]
+    if: >-
+      always() && !cancelled() && needs.configure.result == 'success' &&
+      needs.admit-build.result == 'success' && needs.runtime-environment.result == 'success' &&
+      needs.configure.outputs.build == 'true'
+    runs-on: k8s-runner-group-cpu-flytiger
+    environment: ppu-ci
+    container:
+      image: ${{ inputs.control_image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+    timeout-minutes: 7200
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+      packages: read
+    outputs:
+      bundle_digest: ${{ steps.bundle.outputs.bundle_digest }}
+      bundle_attempt: ${{ github.run_attempt }}
+      environment_digest: ${{ needs.runtime-environment.outputs.environment_digest }}
+      runtime_image_digest: ${{ needs.runtime-environment.outputs.runtime_image_digest }}
+      base_image_digest: ${{ needs.runtime-environment.outputs.base_image_digest }}
+    env:
+      PPU_IMAGE: ${{ needs.runtime-environment.outputs.runtime_image_digest }}
+      MAX_JOBS: '16'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.control_sha }}
+          path: control
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_prefix }}ppu-plan
+          path: .ppu-ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_prefix }}ppu-runtime-environment
+          path: ${{ runner.temp }}/ppu-runtime-export
+      - name: Revalidate the PR before staging or requesting PPU
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I control/.github/scripts/ppu_pr_authorize.py guard
+      - name: Verify and stage the runtime bundle on NAS
+        env:
+          PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+          PPU_CPU_RUN_ROOT: ${{ secrets.PPU_CPU_RUN_ROOT }}
+          PPU_POD_RUN_ROOT: ${{ secrets.PPU_POD_RUN_ROOT }}
+          RUNTIME_DIR: ${{ secrets.PPU_CPU_RUN_ROOT }}/${{ inputs.artifact_prefix }}${{ github.run_id }}-${{ github.run_attempt }}/runtime
+        run: |
+          set -euo pipefail
+          python3 -I .ppu-ci/control/ppu_ci_paths.py run
+          export_dir="$RUNNER_TEMP/ppu-runtime-export"
+          python3 -I control/.github/scripts/ppu_ci_container.py verify-image \
+            --artifact "$export_dir" --archive "$export_dir/environment.tar.gz" \
+            --digest '${{ needs.runtime-environment.outputs.environment_digest }}' \
+            --control-sha '${{ inputs.control_sha }}' --target-sha '${{ inputs.target_sha }}' \
+            --image-digest '${{ needs.runtime-environment.outputs.runtime_image_digest }}' \
+            --base-image-digest '${{ needs.runtime-environment.outputs.base_image_digest }}' --check-only
+          mkdir -p "$RUNTIME_DIR"
+          mv "$export_dir/environment.tar.gz" "$RUNTIME_DIR/.environment.tar.gz"
+          chmod a+r "$RUNTIME_DIR/.environment.tar.gz"
+          mv "$RUNTIME_DIR/.environment.tar.gz" "$RUNTIME_DIR/environment.tar.gz"
+          cp -R "$export_dir/." .ppu-ci/
+      - name: Validate shared DEV/LTS artifacts on one 890P device
+        id: ppu-build
+        uses: flytiger-eco/shared-workflows/cluster-task@main
+        with:
+          image: ${{ needs.runtime-environment.outputs.runtime_image_digest }}
+          nnodes: 0
+          nproc_per_node: 1
+          namespace: ${{ vars.PPU_NAMESPACE || 'ppu-sched' }}
+          node_selector: "board-type=ZW-M890P"
+          host_volumes: ${{ secrets.PPU_HOST_VOLUMES }}
+          source_dir: /opt/megatron-lm
+          artifact_paths: .ppu-ci
+          timeout_minutes: 7140
+          cleanup_policy: always
+          dmesg_policy: on_failure
+          container_options: |
+            shm_size: "64Gi"
+          extra_env: PPU_TARGET_SHA=${{ needs.configure.outputs.target_sha }},PPU_CONTROL_SHA=${{ needs.configure.outputs.control_sha }},PPU_SOURCE_ROOT=/opt/ppu-ci-source,PPU_CONTROL_DIR=/opt/megatron-lm/.ppu-ci/control,PPU_ARTIFACT_DIR=/opt/megatron-lm/.ppu-ci,PPU_ENVIRONMENT_DIGEST=${{ needs.runtime-environment.outputs.environment_digest }},PPU_IMAGE_DIGEST=${{ needs.runtime-environment.outputs.runtime_image_digest }},PPU_BASE_IMAGE_DIGEST=${{ needs.runtime-environment.outputs.base_image_digest }},PPU_IMAGE=${{ needs.runtime-environment.outputs.runtime_image_digest }},PPU_BUNDLE_DIR=${{ secrets.PPU_POD_RUN_ROOT }}/${{ inputs.artifact_prefix }}${{ github.run_id }}-${{ github.run_attempt }}/build,PPU_RUNTIME_ARCHIVE=${{ secrets.PPU_POD_RUN_ROOT }}/${{ inputs.artifact_prefix }}${{ github.run_id }}-${{ github.run_attempt }}/runtime/environment.tar.gz
+          command: |
+            set -euo pipefail
+            umask 022
+            cd /opt/megatron-lm
+            chown -R "$(id -u):$(id -g)" .
+            unset WORLD_SIZE RANK LOCAL_RANK
+            bash "$PPU_CONTROL_DIR/ppu_ci_build.sh"
+            mkdir -p "$PPU_BUNDLE_DIR"
+            cp -R .ppu-ci/. "$PPU_BUNDLE_DIR/"
+            chmod -R a+rX "$PPU_BUNDLE_DIR"
+            printf '%s\n' "$PPU_TARGET_SHA" > "$PPU_BUNDLE_DIR/.complete"
+      - name: Check PPU build status and returned artifacts
+        id: bundle
+        if: ${{ always() && !cancelled() }}
+        shell: bash
+        env:
+          PPU_STATUS: ${{ steps.ppu-build.outputs.job_status }}
+          PPU_OUTCOME: ${{ steps.ppu-build.outcome }}
+          PPU_BUNDLE_DIR: ${{ secrets.PPU_CPU_RUN_ROOT }}/${{ inputs.artifact_prefix }}${{ github.run_id }}-${{ github.run_attempt }}/build
+          PPU_TARGET_SHA: ${{ needs.configure.outputs.target_sha }}
+          PPU_CONTROL_SHA: ${{ needs.configure.outputs.control_sha }}
+          PPU_ENVIRONMENT_DIGEST: ${{ needs.runtime-environment.outputs.environment_digest }}
+          PPU_IMAGE_DIGEST: ${{ needs.runtime-environment.outputs.runtime_image_digest }}
+          PPU_BASE_IMAGE_DIGEST: ${{ needs.runtime-environment.outputs.base_image_digest }}
+        run: |
+          set -euo pipefail
+          [[ "$PPU_OUTCOME" == success && "$PPU_STATUS" == succeeded ]] || exit 1
+          [[ "$(< "$PPU_BUNDLE_DIR/.complete")" == "$PPU_TARGET_SHA" ]] || exit 1
+          [[ "$(< "$PPU_BUNDLE_DIR/commit.txt")" == "$PPU_TARGET_SHA" ]] || exit 1
+          [[ "$(< "$PPU_BUNDLE_DIR/control.txt")" == "$PPU_CONTROL_SHA" ]] || exit 1
+          diff -r .ppu-ci/control "$PPU_BUNDLE_DIR/control"
+          [[ "$(< "$PPU_BUNDLE_DIR/image.txt")" == "$PPU_IMAGE" ]] || exit 1
+          [[ -s "$PPU_BUNDLE_DIR/runtime-image.json" ]] || exit 1
+          python3 -I .ppu-ci/control/ppu_ci_container.py verify-image \
+            --artifact "$PPU_BUNDLE_DIR" --digest "$PPU_ENVIRONMENT_DIGEST" \
+            --control-sha "$PPU_CONTROL_SHA" --target-sha "$PPU_TARGET_SHA" \
+            --image-digest "$PPU_IMAGE_DIGEST" --base-image-digest "$PPU_BASE_IMAGE_DIGEST" --check-only
+          cmp .ppu-ci/manifest.json "$PPU_BUNDLE_DIR/manifest.json"
+          [[ ! -e .ppu-ci/functional-manifest.json ]] ||
+            cmp .ppu-ci/functional-manifest.json "$PPU_BUNDLE_DIR/functional-manifest.json"
+          digest=$(sha256sum "$PPU_BUNDLE_DIR/bundle-integrity.json")
+          digest=${digest%% *}
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          printf 'bundle_digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+      - name: Export checked public evidence
+        id: public-build-305
+        env:
+          PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+          PPU_CPU_RUN_ROOT: ${{ secrets.PPU_CPU_RUN_ROOT }}
+          PPU_POD_RUN_ROOT: ${{ secrets.PPU_POD_RUN_ROOT }}
+          EXPORT_SOURCE: ${{ secrets.PPU_CPU_RUN_ROOT }}/${{ inputs.artifact_prefix }}${{ github.run_id }}-${{ github.run_attempt }}/build/
+        run: 'python3 -I .ppu-ci/control/ppu_ci_export.py --source "$EXPORT_SOURCE" --destination .ppu-public/build-305 --kind bundle'
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.public-build-305.outcome == 'success' }}
+        with:
+          overwrite: true
+          name: ${{ inputs.artifact_prefix }}ppu-bundle
+          path: .ppu-public/build-305/
+          include-hidden-files: true
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+  unit-tests:
+    needs: [configure, build]
+    if: >-
+      always() && !cancelled() && needs.configure.result == 'success' &&
+      needs.build.result == 'success' && needs.configure.outputs.unit_test == 'true'
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+      packages: read
+    uses: ./.github/workflows/ppu-ut.yml
+    secrets:
+      PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+      PPU_CPU_RUN_ROOT: ${{ secrets.PPU_CPU_RUN_ROOT }}
+      PPU_POD_RUN_ROOT: ${{ secrets.PPU_POD_RUN_ROOT }}
+      PPU_CPU_ASSETS_ROOT: ${{ secrets.PPU_CPU_ASSETS_ROOT }}
+      PPU_POD_ASSETS_ROOT: ${{ secrets.PPU_POD_ASSETS_ROOT }}
+    with:
+      artifact_prefix: ${{ inputs.artifact_prefix }}
+      matrix: ${{ needs.configure.outputs.unit_matrix }}
+      bundle_digest: ${{ needs.build.outputs.bundle_digest }}
+      bundle_attempt: ${{ needs.build.outputs.bundle_attempt }}
+      environment_digest: ${{ needs.build.outputs.environment_digest }}
+      runtime_image_digest: ${{ needs.build.outputs.runtime_image_digest }}
+      base_image_digest: ${{ needs.build.outputs.base_image_digest }}
+      control_image: ${{ inputs.control_image }}
+      target_sha: ${{ needs.configure.outputs.target_sha }}
+      control_sha: ${{ needs.configure.outputs.control_sha }}
+      manual_pr: ${{ needs.configure.outputs.manual_pr == 'true' }}
+      threshold_percent: ${{ needs.configure.outputs.threshold_percent }}
+      scope: ${{ needs.configure.outputs.scope }}
+  functional-tests:
+    needs: [configure, functional-assets, build, unit-tests]
+    if: >-
+      always() && !cancelled() && needs.configure.result == 'success' &&
+      needs.functional-assets.result == 'success' && needs.build.result == 'success' &&
+      ((needs.configure.outputs.test_kind == 'combined' && needs.unit-tests.result == 'success') ||
+       (needs.configure.outputs.test_kind == 'functional' && needs.configure.outputs.functional_mode == 'regression'))
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+      packages: read
+    uses: ./.github/workflows/ppu-functional.yml
+    secrets:
+      PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+      PPU_CPU_RUN_ROOT: ${{ secrets.PPU_CPU_RUN_ROOT }}
+      PPU_POD_RUN_ROOT: ${{ secrets.PPU_POD_RUN_ROOT }}
+      PPU_CPU_ASSETS_ROOT: ${{ secrets.PPU_CPU_ASSETS_ROOT }}
+      PPU_POD_ASSETS_ROOT: ${{ secrets.PPU_POD_ASSETS_ROOT }}
+    with:
+      artifact_prefix: ${{ inputs.artifact_prefix }}
+      matrix: ${{ needs.configure.outputs.functional_matrix }}
+      bundle_digest: ${{ needs.build.outputs.bundle_digest }}
+      bundle_attempt: ${{ needs.build.outputs.bundle_attempt }}
+      environment_digest: ${{ needs.build.outputs.environment_digest }}
+      runtime_image_digest: ${{ needs.build.outputs.runtime_image_digest }}
+      base_image_digest: ${{ needs.build.outputs.base_image_digest }}
+      control_image: ${{ inputs.control_image }}
+      target_sha: ${{ needs.configure.outputs.target_sha }}
+      control_sha: ${{ needs.configure.outputs.control_sha }}
+  result:
+    needs: [configure, functional-assets, admit-build, build, unit-tests, functional-tests]
+    if: always() && !cancelled() && inputs.allowed
+    runs-on: ubuntu-latest
+    outputs:
+      execution_success: ${{ steps.result.outputs.execution_success }}
+    steps:
+      - id: result
+        env:
+          SUCCESS: ${{ needs.configure.result == 'success' && needs.admit-build.result == 'success' && needs.build.result == 'success' && needs.unit-tests.result == 'success' }}
+          CONFIGURE_RESULT: ${{ needs.configure.result }}
+          BUILD_ENABLED: ${{ needs.configure.outputs.build }}
+          UT_ENABLED: ${{ needs.configure.outputs.unit_test }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          TEST_KIND: ${{ needs.configure.outputs.test_kind }}
+          FUNCTIONAL_MODE: ${{ needs.configure.outputs.functional_mode }}
+          ASSETS_RESULT: ${{ needs.functional-assets.result }}
+          FUNCTIONAL_SUCCESS: ${{ needs.configure.result == 'success' && needs.functional-assets.result == 'success' && needs.admit-build.result == 'success' && needs.build.result == 'success' && needs.functional-tests.result == 'success' }}
+          UT_RESULT: ${{ needs.unit-tests.result }}
+        run: |
+          if [[ "$TEST_KIND" == combined ]]; then
+            # Combined runs require both UT and functional tests to pass.
+            ut_ok=false
+            [[ "$UT_RESULT" == success && "$UT_ENABLED" == true ]] && ut_ok=true
+            combined=false
+            [[ "$ut_ok" == true && "$FUNCTIONAL_SUCCESS" == true ]] && combined=true
+            printf 'execution_success=%s\n' "$combined" >> "$GITHUB_OUTPUT"
+            [[ "$combined" == true ]]
+            exit $?
+          fi
+          if [[ "$TEST_KIND" == functional ]]; then
+            if [[ "$FUNCTIONAL_MODE" == assets ]]; then
+              echo 'execution_success=false' >> "$GITHUB_OUTPUT"
+              echo 'Asset preflight only; numerical regression has not been executed.' >> "$GITHUB_STEP_SUMMARY"
+              [[ "$CONFIGURE_RESULT" == success && "$ASSETS_RESULT" == success ]]
+            else
+              printf 'execution_success=%s\n' "$FUNCTIONAL_SUCCESS" >> "$GITHUB_OUTPUT"
+              [[ "$FUNCTIONAL_SUCCESS" == true ]]
+            fi
+            exit $?
+          fi
+          printf 'execution_success=%s\n' "$SUCCESS" >> "$GITHUB_OUTPUT"
+          [[ "$SUCCESS" == true ]] && exit 0
+          [[ "$CONFIGURE_RESULT" == success && "$BUILD_ENABLED" == false ]] && exit 0
+          [[ "$CONFIGURE_RESULT" == success && "$UT_ENABLED" == false && "$BUILD_RESULT" == success ]] && exit 0
+          exit 1

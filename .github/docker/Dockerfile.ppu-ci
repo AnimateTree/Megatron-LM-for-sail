@@ -1,0 +1,162 @@
+# syntax=docker/dockerfile:1.7
+ARG PPU_IMAGE=pkg.flytiger-eco.com/docker_release/pytorch:sdk2.2.0-2.13.0-ubuntu24.04-cuda13.0-py312-20261001
+
+FROM ${PPU_IMAGE} AS dependencies
+USER root
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+ENV PIP_INDEX_URL=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple \
+    PIP_CONFIG_FILE=/dev/null PIP_EXTRA_INDEX_URL="" PIP_FIND_LINKS="" \
+    PIP_NO_INPUT=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_CACHE_DIR=1 \
+    DEBIAN_FRONTEND=noninteractive TORCH_CPP_LOG_LEVEL=ERROR MAX_JOBS=16
+COPY docker/export_environment.py /build/export_environment.py
+COPY docker/ppu-dependencies.toml /build/
+COPY pyproject.toml uv.lock /build/
+RUN <<'PPU_DEPENDENCIES'
+set -euo pipefail
+apt-get update
+apt-get install -y --no-install-recommends git ca-certificates wget gettext-base make
+python3 -m pip uninstall --yes megatron-core cloud-tpu-client protobuf
+python3 /build/export_environment.py isolate
+[[ -f /build/export_environment.py && -f /build/pyproject.toml ]]
+export VIRTUAL_ENV=/opt/ppu-ci-venv
+export PATH="/build/uv-bootstrap/bin:$VIRTUAL_ENV/bin:$PATH"
+cd /build
+# Bootstrap only the adapter and uv; all runtime/build dependencies are then synced by uv.
+python -m pip install --index-url "$PIP_INDEX_URL" --report /build/packaging-install.json \
+    'packaging>=24.2' 'tomlkit==0.13.3'
+python -m pip install --index-url "$PIP_INDEX_URL" --report /build/build-tools-install.json \
+    'setuptools>=80' wheel ninja
+python - <<'PY_NATIVE'
+import tomllib
+from pathlib import Path
+profile = tomllib.loads(Path('/build/ppu-dependencies.toml').read_text())
+Path('/build/uv-bootstrap.txt').write_text(profile['tools']['uv-bootstrap'] + '\n')
+Path('/build/ppu-requirements.txt').write_text(
+    '\n'.join(f'{name}=={version}' for name, version in profile['versions'].items()) + '\n'
+)
+PY_NATIVE
+python -m pip install --no-deps --target /build/uv-bootstrap -r /build/uv-bootstrap.txt
+# Read metadata from the actual PPU distributions; do not let pip resolve ordinary dependencies.
+python -m pip install --index-url "$PIP_INDEX_URL" --no-deps --no-build-isolation \
+    --report /build/functional-package-install.json -r /build/ppu-requirements.txt
+python /build/export_environment.py prepare
+python /build/export_environment.py install
+install -m 0644 /build/export_environment.py \
+    "$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/ppu_environment.py"
+python -I - <<'PY'
+import hashlib
+import importlib.metadata as md
+import sys
+import sysconfig
+from pathlib import Path
+
+distribution = md.distribution('fla-core')
+if distribution.version != '0.4.1+v0.1.0.ppu2.2.0':
+    raise RuntimeError('FLA Core version does not match the PPU constraint')
+path = Path(distribution.locate_file('fla/modules/l2norm.py')).resolve()
+if not path.is_relative_to(Path(sys.prefix).resolve()):
+    raise RuntimeError('FLA Core patch target is outside the build environment')
+source = path.read_text()
+original = '''def l2norm(
+    x: torch.Tensor,
+    eps: float = 1e-6,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    return L2NormFunction.apply(x, eps, output_dtype)'''
+replacement = '''def l2norm(
+    x: torch.Tensor,
+    eps: float = 1e-6,
+    output_dtype: torch.dtype | None = None,
+    *,
+    dim: int = -1,
+) -> torch.Tensor:
+    if not isinstance(dim, int) or isinstance(dim, bool) or dim not in (-1, x.ndim - 1):
+        raise ValueError("PPU FLA Core l2norm only supports the last dimension")
+    return L2NormFunction.apply(x, eps, output_dtype)'''
+if source.count(original) != 1:
+    raise RuntimeError('FLA Core patch target is not unique or the source has changed')
+patched = source.replace(original, replacement)
+compile(patched, str(path), 'exec')
+path.write_text(patched)
+patches = {'fla-l2norm': hashlib.sha256(patched.encode()).hexdigest()}
+
+distribution = md.distribution('transformer-engine')
+if distribution.version != '2.16+v0.1.0.ppu2.2.0':
+    raise RuntimeError('Transformer Engine version does not match the PPU constraint')
+path = Path(distribution.locate_file(
+    'transformer_engine/pytorch/attention/dot_product_attention/context_parallel.py'
+)).resolve()
+if not path.is_relative_to(Path(sys.prefix).resolve()):
+    raise RuntimeError('TE patch target is outside the build environment')
+source = path.read_text()
+original = '''            dq[cu_seqlens_q_padded[-1] :].fill_(0)
+            dk[cu_seqlens_kv_padded[-1] :].fill_(0)
+            dv[cu_seqlens_kv_padded[-1] :].fill_(0)'''
+replacement = '''            _ppu_zero_cp_padding(dq, cu_seqlens_q_padded)
+            _ppu_zero_cp_padding(dk, cu_seqlens_kv_padded)
+            _ppu_zero_cp_padding(dv, cu_seqlens_kv_padded)'''
+if source.count(original) != 1 or '_ppu_zero_cp_padding' in source:
+    raise RuntimeError('TE CP patch target is not unique or the source has changed')
+patched = source.replace(original, replacement) + '''
+
+def _ppu_zero_cp_padding(gradient, cu_seqlens):
+    indices = torch.arange(gradient.shape[0], device=gradient.device)
+    mask = (indices >= cu_seqlens[-1]).view(-1, *([1] * (gradient.ndim - 1)))
+    gradient.masked_fill_(mask, 0)
+'''
+compile(patched, str(path), 'exec')
+path.write_text(patched)
+patches['te-cp-padding'] = hashlib.sha256(patched.encode()).hexdigest()
+import json
+Path('/build/compatibility-patches.json').write_text(json.dumps(patches, sort_keys=True))
+site = Path(sysconfig.get_path('purelib'))
+(site / '00-ppu-functional-google-namespace.pth').write_text(
+    'import importlib; importlib.invalidate_caches(); import google\n'
+)
+PY
+python -m ppu_environment check
+python - <<'PY'
+import hashlib
+import urllib.request
+from pathlib import Path
+
+url = 'https://github.com/mikefarah/yq/releases/download/v4.47.2/yq_linux_amd64'
+with urllib.request.urlopen(url, timeout=60) as response:
+    content = response.read()
+if hashlib.sha256(content).hexdigest() != '1bb99e1019e23de33c7e6afc23e93dad72aad6cf2cb03c797f068ea79814ddb0':
+    raise RuntimeError('Official Mike Farah yq binary digest mismatch')
+path = Path('/opt/ppu-ci-venv/bin/yq')
+path.write_bytes(content)
+path.chmod(0o755)
+PY
+PPU_DEPENDENCIES
+ENV VIRTUAL_ENV=/opt/ppu-ci-venv UV_PROJECT_ENVIRONMENT=/opt/ppu-ci-venv \
+    UV_NO_SYNC=1 UV_PYTHON_DOWNLOADS=never PYTHONNOUSERSITE=1 \
+    PATH="/opt/ppu-ci-venv/bin:${PATH}"
+
+FROM dependencies AS runtime
+ARG TARGET_SHA
+ARG CONTROL_SHA
+WORKDIR /build/source
+COPY source/ ./
+COPY control/ /build/control/
+RUN --network=none test "${#TARGET_SHA}" = 40 && test "${#CONTROL_SHA}" = 40 \
+    && install -m 0644 /build/control/ppu_pytest_policy.py \
+        "$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/ppu_pytest_policy.py" \
+    && install -m 0644 /build/control/ppu_functional_pytest.py \
+        "$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/ppu_functional_pytest.py" \
+    && python -m pip wheel --no-build-isolation --no-deps --wheel-dir /build/wheels . \
+    && python setup.py build_ext --inplace \
+    && make -C megatron/core/datasets \
+    && make -q -C megatron/core/datasets \
+    && python -m pip install --no-index --no-deps --ignore-installed \
+        --report /build/source-package-install.json /build/wheels/*.whl \
+    && python -m ppu_environment check \
+    && python /build/export_environment.py runtime \
+    && mv /build/source /opt/ppu-ci-source \
+    && tar -C /opt \
+        --exclude=ppu-ci-venv/lib/python3.12/site-packages/torch \
+        --exclude=ppu-ci-venv/lib/python3.12/site-packages/triton \
+        -cf - ppu-ci-venv ppu-ci-source | gzip -1 > /exports/environment.tar.gz
+FROM scratch AS runtime-export
+COPY --from=runtime /exports/ /
