@@ -30,6 +30,7 @@ from megatron.core.utils import (
     get_pg_size,
     get_tensor_model_parallel_group_if_none,
     is_torch_min_version,
+    is_v900_dense_rtc_enabled,
     make_tp_sharded_tensor_for_checkpoint,
     prepare_input_tensors_for_wgrad_compute,
 )
@@ -575,13 +576,14 @@ class LinearWithFrozenWeight(torch.autograd.Function):
         """Backward with frozen weight."""
         (weight,) = ctx.saved_tensors
         grad_output = grad_output.to(ctx.input_dtype)
-        if grad_output.dim() > 2:
+        grad_input = _v900_bf16_gemm(weight, grad_output, "NN")
+        if grad_input is None and grad_output.dim() > 2:
             # Work around PyTorch matmul not folding some size-1 leading dims to mm.
             # Remove this once https://github.com/pytorch/pytorch/issues/186148 is fixed.
             grad_output_2d = grad_output.reshape(-1, grad_output.size(-1))
             grad_input = grad_output_2d.matmul(weight)
             grad_input = grad_input.reshape(*grad_output.shape[:-1], weight.size(1))
-        else:
+        elif grad_input is None:
             grad_input = grad_output.matmul(weight)
 
         if ctx.allreduce_dgrad:
@@ -589,6 +591,23 @@ class LinearWithFrozenWeight(torch.autograd.Function):
             torch.distributed.all_reduce(grad_input, group=ctx.tp_group)
 
         return grad_input, None, None, None, None, None
+
+
+def _v900_bf16_gemm(a, b, layout):
+    """Use TE for local BF16 matmuls, leaving communication and autograd in Megatron."""
+    if (
+        not a.is_cuda
+        or a.dtype != torch.bfloat16
+        or b.dtype != torch.bfloat16
+        or torch.is_grad_enabled()
+        or not is_v900_dense_rtc_enabled(a.device)
+    ):
+        return None
+    from megatron.core.extensions.transformer_engine import te_general_gemm
+
+    return te_general_gemm(
+        a.contiguous(), b.contiguous(), out_dtype=a.dtype, layout=layout, grad=layout != "TN"
+    )[0]
 
 
 def _linear_forward(
@@ -599,7 +618,9 @@ def _linear_forward(
 ) -> torch.Tensor:
     """Run a linear GEMM with an optional output dtype distinct from its input dtype."""
     if output_dtype is None or output_dtype == input.dtype:
-        output = torch.matmul(input, weight.t())
+        output = _v900_bf16_gemm(weight, input, "TN")
+        if output is None:
+            output = torch.matmul(input, weight.t())
         if bias is not None:
             output = output + bias
         return output
@@ -807,7 +828,6 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
         input, weight = ctx.saved_tensors
         main_grad = ctx.main_grad
         use_bias = ctx.use_bias
-        # TE owns only the forward GEMM here; Megatron retains the backward contract.
         # Cast dY to the input dtype to match the legacy FP32-logit-cast backward path.
         grad_output = grad_output.to(ctx.input_dtype)
 
@@ -848,7 +868,9 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                 total_input = all_gather_buffer
             else:
                 total_input = input
-        grad_input = grad_output.matmul(weight)
+        grad_input = _v900_bf16_gemm(weight, grad_output, "NN")
+        if grad_input is None:
+            grad_input = grad_output.matmul(weight)
 
         if ctx.sequence_parallel and wgrad_compute:
             # pylint: disable=possibly-used-before-assignment
@@ -958,7 +980,9 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                 else:
                     torch.matmul(grad_output.t(), total_input, out=grad_weight)
             else:
-                grad_weight = grad_output.t().matmul(total_input)
+                grad_weight = _v900_bf16_gemm(total_input, grad_output, "NT")
+                if grad_weight is None:
+                    grad_weight = grad_output.t().matmul(total_input)
         grad_bias = grad_output.sum(dim=0) if use_bias else None
 
         # GTP: reduce-scatter wgrad

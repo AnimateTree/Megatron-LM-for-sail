@@ -26,7 +26,7 @@ def split_megakernel_backend_config(config: TransformerConfig) -> tuple[str, dic
 
 def megakernel_fuses_shared_expert(config: TransformerConfig) -> bool:
     """Resolve shared execution from structural compatibility, independently of activation."""
-    if config.moe_megakernel_backend is None:
+    if config.moe_megakernel_backend in (None, "te_mxfp8"):
         return False
     if config.moe_megakernel_backend not in ("mok", "cutemok"):
         raise ValueError(f"Unsupported MoE megakernel backend: {config.moe_megakernel_backend!r}")
@@ -61,6 +61,10 @@ def build_megakernel_backend(
     do not acquire optional megakernel dependencies.
     """
     backend = config.moe_megakernel_backend
+    if backend == "te_mxfp8":
+        from .te_mxfp8 import TEMXFP8MegaMoE
+
+        return TEMXFP8MegaMoE(config, ep_group, routed_experts, num_local_experts)
     if backend in ("mok", "cutemok"):
         from megatron.core.transformer.moe.megakernel.mok.backend import MoKMegakernel
 

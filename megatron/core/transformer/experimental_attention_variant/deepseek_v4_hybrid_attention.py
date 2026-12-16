@@ -33,7 +33,7 @@ from megatron.core.transformer.spec_utils import ModuleSpec, build_module, get_m
 from megatron.core.transformer.torch_norm import LayerNormBuilder
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.typed_torch import apply_module, not_none
-from megatron.core.utils import get_pg_size, is_te_min_version
+from megatron.core.utils import get_pg_size, is_te_min_version, is_v900_dense_rtc_enabled
 
 try:
     from megatron.core.fusions.fused_mla_yarn_rope_apply import (
@@ -407,7 +407,8 @@ class DSv4HybridAttention(Attention):
     def _apply_linear_o_group_proj(self, input_: torch.Tensor) -> torch.Tensor:
         """Apply TE BatchedLinear when available, otherwise the legacy grouped projection.
 
-        The legacy projection runs as copy-free strided-batched GEMMs (MCORE_DSV4_GROUP_PROJ_BMM)
+        V900 uses TE RTC for BF16 and MXFP8. Elsewhere the legacy projection
+        runs as copy-free strided-batched GEMMs (MCORE_DSV4_GROUP_PROJ_BMM)
         for nonempty contiguous CUDA inputs with the weight's dtype, else as torch.einsum.
         """
         if self._uses_batched_linear:
@@ -417,6 +418,22 @@ class DSv4HybridAttention(Attention):
                     return self.linear_o_group_proj(input_)
             return self.linear_o_group_proj(input_)
         weight = self._linear_o_group_proj_weight
+        if (
+            input_.is_cuda
+            and input_.dtype == weight.dtype == torch.bfloat16
+            and self.config.dsv4_version == "v4.1"
+            and not self.config.fp4
+            and (
+                not self.config.fp8
+                or (self.config.fp8 == "e4m3" and self.config.fp8_recipe == "mxfp8")
+            )
+            and is_v900_dense_rtc_enabled(input_.device)
+        ):
+            from transformer_engine.pytorch.cpp_extensions.v900_gemm import grouped_projection
+            from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+
+            mxfp8 = self.config.fp8 == "e4m3" and FP8GlobalStateManager.is_fp8_enabled()
+            return grouped_projection(input_, weight, mxfp8=mxfp8)
         if (
             _GROUP_PROJ_BMM
             and input_.is_cuda

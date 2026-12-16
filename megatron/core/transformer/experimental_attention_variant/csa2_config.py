@@ -6,6 +6,18 @@ import math
 
 import torch
 
+from megatron.core.utils import is_v900_dense_rtc_enabled
+
+
+def use_v900_selection(config) -> bool:
+    """Use V900 RTC for native SBHD MXFP8 selection only."""
+    return (
+        config.dsa_kernel_backend == "none"
+        and config.params_dtype == torch.bfloat16
+        and config.dsa_indexer_head_dim % 32 == 0
+        and is_v900_dense_rtc_enabled()
+    )
+
 
 def validate_csa2_config(config) -> None:
     """Reject inconsistent owners, compression ratios and hierarchical candidate pools."""
@@ -43,7 +55,7 @@ def validate_csa2_config(config) -> None:
         raise NotImplementedError("CSA2 does not support FP4 or custom weight QAT")
     if config.dsa_indexer_precision not in ("bf16", "mxfp8"):
         raise ValueError("CSA2 indexer precision must be bf16 or mxfp8")
-    if config.dsa_indexer_precision == "mxfp8":
+    if config.dsa_indexer_precision == "mxfp8" and not use_v900_selection(config):
         if config.dsa_kernel_backend != "cudnn":
             raise ValueError("CSA2 MXFP8 selection requires the cuDNN backend")
         if torch.cuda.get_device_capability()[0] < 10:

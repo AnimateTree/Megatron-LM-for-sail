@@ -296,6 +296,17 @@ def experimental_cls(introduced_with_version: str):
     return validator
 
 
+def is_v900_dense_rtc_enabled(device=None) -> bool:
+    """Ask the optional TE extension whether V900 dense RTC is enabled."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability(device) != (9, 0):
+        return False
+    try:
+        from transformer_engine.pytorch.cpp_extensions import v900_gemm
+    except ImportError:
+        return False
+    return v900_gemm.is_enabled(device)
+
+
 def get_te_version():
     """Get TE version from __version__; if not available use pip's. Use caching."""
     if not HAVE_PACKAGING:

@@ -61,6 +61,7 @@ from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.utils import get_pg_size
 
+from .csa2_config import use_v900_selection
 from .csa_utils.csa2_candidates import (
     CSA2CandidateBlocks,
     candidate_blocks_from_scores,
@@ -737,7 +738,11 @@ class CSA2Indexer(MegatronModule):
             and os.environ.get("DSV41_NATIVE_INDEXER") != "1"
         )
         self.precision = getattr(config, "dsa_indexer_precision", "bf16")
-        if self.precision == "mxfp8" and not self.use_fused_kernels:
+        if (
+            self.precision == "mxfp8"
+            and not self.use_fused_kernels
+            and not use_v900_selection(config)
+        ):
             raise ValueError("CSA2 MXFP8 selection requires the fused indexer backend")
         if self.precision == "mxfp8":
             require(
@@ -908,6 +913,7 @@ class CSA2Indexer(MegatronModule):
         candidates: CSA2CandidateBlocks | torch.Tensor | None = None,
         thd_layout: CSA2THDLayout | None = None,
         compressed_layout: CSA2THDCompressionLayout | None = None,
+        v900_selection: bool = False,
     ) -> torch.Tensor:
         """Native masked scores for supervision and candidate selection."""
         if isinstance(candidates, CSA2CandidateBlocks):
@@ -915,6 +921,8 @@ class CSA2Indexer(MegatronModule):
                 k.shape[0], thd_layout=thd_layout, compressed_layout=compressed_layout
             )
         scaled_weights = weights.float() * (self.head_dim**-0.5 * self.n_heads**-0.5)
+        if v900_selection and thd_layout is not None:
+            raise NotImplementedError("V900 MXFP8 index selection currently requires SBHD")
         if thd_layout is not None:
             if _CHUNK_NATIVE_INDEXER and not self.config.dsa_indexer_use_sparse_loss:
                 scores = ChunkedScores.apply(q, k, scaled_weights)
@@ -933,8 +941,13 @@ class CSA2Indexer(MegatronModule):
             if candidates is not None:
                 valid = valid & candidates
             return scores.masked_fill(~valid, -torch.inf)
-        scores = torch.einsum("sbhd,tbd->bsht", q.float(), k.float()).relu()
-        scores = (scores * scaled_weights.permute(1, 0, 2).unsqueeze(-1)).sum(dim=2)
+        if v900_selection:
+            from transformer_engine.pytorch.cpp_extensions.v900_gemm import indexer_scores
+
+            scores = indexer_scores(q, k, scaled_weights)
+        else:
+            scores = torch.einsum("sbhd,tbd->bsht", q.float(), k.float()).relu()
+            scores = (scores * scaled_weights.permute(1, 0, 2).unsqueeze(-1)).sum(dim=2)
         visible = torch.arange(1, q.shape[0] + 1, device=q.device) // self.compress_ratio
         causal = torch.arange(k.shape[0], device=q.device)[None, :] < visible[:, None]
         scores = scores.masked_fill(~causal, -torch.inf)
@@ -1118,6 +1131,10 @@ class CSA2Indexer(MegatronModule):
             del q, k, weights
         with torch.no_grad():
             selection_scores = scores
+            if native_selection and self.precision == "mxfp8":
+                selection_scores = self._score_projected(
+                    q, k, weights, v900_selection=True, **score_kwargs
+                )
             candidate_blocks = None
             if fused_topk and return_candidates:
                 indices, candidate_blocks = self._fused_topk_and_candidates(inputs)

@@ -3,9 +3,10 @@
 This composition uses main's HybridModel, MoE, distributed optimizer and packed CP
 path. Each logical block is `VE`: CSA2 attention followed by MoE. It does not
 include vision, DSpark or FP4 QAT. The fused attention uses
-main's 512-dimensional KV path, with BF16 or MXFP8 index selection, H32/H64 and D128. MXFP8 selection
-requires SM100 or later and the cuDNN backend; indexer supervision retains its
-original BF16/FP32 path.
+main's 512-dimensional KV path, with BF16 or MXFP8 index selection, H32/H64 and D128.
+Fused MXFP8 selection requires SM100 or later and the cuDNN backend.
+The [V900 smoke test](#v900-single-device-smoke-test) uses native CSA2 with
+TE RTC for MXFP8 selection. Both paths keep indexer supervision in BF16/FP32.
 
 A small GPU smoke configuration (requires the normal Megatron CI container,
 FlashMLA and cuDNN Frontend):
@@ -467,6 +468,39 @@ parameter gather. Each precision completed 12 iterations without skipped or
 non-finite logged steps. Full cross-branch, same-weight gradient parity and
 released-model convergence are separate from these training checks.
 
+
+## V900 single-device smoke test
+
+Activate an environment with the V900 build of Transformer Engine that provides
+`cpp_extensions.v900_gemm` and `mxfp8_mega_moe(..., clamp_value=...)`. The RTC
+grouped GEMMs require the V900 CUTLASS3 headers. For an external checkout, set
+`NVTE_V900_CUTLASS_DIR` to its root before configuring the TE build.
+
+Run from the Megatron repository root with one visible V900. The second argument
+sets the iteration count. Additional arguments are forwarded to `pretrain_hybrid.py`.
+
+```bash
+bash examples/deepseek_v41/pretrain_v900.sh chain 3
+bash examples/deepseek_v41/pretrain_v900.sh wide 10
+V900_DTYPE=bf16 bash examples/deepseek_v41/pretrain_v900.sh wide 10
+bash examples/deepseek_v41/pretrain_v900.sh schedule 10
+```
+
+All variants use synthetic text, micro-batch 4, sequence length 2048, eight
+experts and BF16 parameters. The six-block chain covers SWA, Full
+and Reuse at ratios 2 and 1, and Reindex at ratio 1. The wide variant raises
+the hidden size from 256 to 5120, uses top-6 routing and clamps SwiGLU at 10.
+The schedule variant runs 40 blocks at hidden size 256 with top-2 routing.
+
+On V900, TE automatically uses the CUTLASS RTC grouped backend for eligible
+BF16 and MXFP8 dense GEMMs. The launcher sets `NVTE_USE_CUTLASS_GROUPED_GEMM=1`,
+`NVTE_USE_CUTLASS_GROUPED_GEMM_RTC=1` and `NVTE_FORCE_RTC_NO_FALLBACK=1`.
+This covers the grouped output projection, shared expert and BF16 LM head.
+The default `V900_DTYPE=mxfp8` selects E4M3, MXFP8 index selection in SBHD
+layout and `--moe-megakernel-backend te_mxfp8` for TP=EP=1 dropless experts.
+`V900_DTYPE=bf16` selects the native BF16 indexer and TEGroupedMLP instead.
+Megatron owns routing, the shared expert and optimizer state in both cases.
+These runs check training on one device with reduced expert counts.
 
 ## MXFP8 configuration
 

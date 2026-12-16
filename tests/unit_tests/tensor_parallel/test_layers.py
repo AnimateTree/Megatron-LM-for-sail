@@ -16,6 +16,7 @@ from megatron.core.tensor_parallel.layers import (
     linear_with_grad_accumulation_and_async_allreduce,
 )
 from megatron.core.tensor_parallel.mappings import gather_from_tensor_model_parallel_region
+from megatron.core.utils import is_v900_dense_rtc_enabled
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -289,6 +290,42 @@ def test_LinearWithFrozenWeight(tensor_parallel, allreduce_dgrad):
     assert torch.allclose(input_data.grad, expected_grad)
 
     Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_v900_bf16_linear_rtc(frozen):
+    """The local BF16 LM head uses one RTC group for each requested GEMM."""
+    if not is_v900_dense_rtc_enabled():
+        pytest.skip("requires V900 with TE dense RTC")
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        x = torch.randn(8, 4, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        w = torch.randn(96, 128, device="cuda", dtype=torch.bfloat16, requires_grad=not frozen)
+        dy = torch.randn(8, 4, 96, device="cuda", dtype=torch.bfloat16)
+        linear = (
+            linear_with_frozen_weight
+            if frozen
+            else linear_with_grad_accumulation_and_async_allreduce
+        )
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+            y = linear(x, w, None, False, False, False, None, None)
+            y.backward(dy)
+            torch.cuda.synchronize()
+        kernels = [
+            e.name
+            for e in prof.events()
+            if e.device_type == torch.autograd.DeviceType.CUDA
+            and e.name.startswith("nvte_grouped_gemm3_bf16")
+        ]
+        assert len(kernels) == (2 if frozen else 3), kernels
+        torch.testing.assert_close(y, torch.nn.functional.linear(x, w))
+        torch.testing.assert_close(x.grad, dy @ w)
+        if frozen:
+            assert w.grad is None
+        else:
+            torch.testing.assert_close(w.grad, dy.flatten(0, 1).T @ x.flatten(0, 1))
+    finally:
+        Utils.destroy_model_parallel()
 
 
 def test_LinearWithFrozenWeight_3d_input_matches_torch_linear():
