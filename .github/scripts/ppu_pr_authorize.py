@@ -238,17 +238,9 @@ def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=ti
             require_maintainer(actor, api)
         if capture_ref := functional_config.get("golden_capture_ref"):
             capture_sha = functional_config["golden_capture_sha"]
-            current_main = current_base_sha(api)
-            current_source = (
-                current_main if capture_ref == "main" else current_base_sha(api, "refs/heads/dev")
-            )
-            if result["control_sha"] != current_main or capture_sha != current_source:
-                raise ValueError(
-                    "Golden capture requires current trusted main and source SHAs; "
-                    "start a new capture if either branch has advanced"
-                )
+            if capture_sha != result["control_sha"] or not base_is_current(capture_sha, api, ref):
+                raise ValueError("Golden capture requires the current SHA of the workflow branch")
             result.update(
-                target_sha=capture_sha,
                 golden_capture_ref=capture_ref,
                 golden_capture_sha=capture_sha,
             )
@@ -320,7 +312,7 @@ def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=ti
                 full_sha(pr["head"]["sha"]) != requested_sha
                 or pr["head"]["repo"]["full_name"] != original["head"]["repo"]["full_name"]
             ):
-                raise StaleSnapshot("PR head changed; run the current PR by number")
+                raise StaleSnapshot("PR head changed. Post /ci with the new full head SHA")
         elif pr_identity(pr) != pr_identity(original):
             raise StaleSnapshot("PR identity or lifecycle state changed since the event")
         requested_base = current_base_sha(api, base_ref)
@@ -341,7 +333,7 @@ def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=ti
             raise ValueError("The authorized PR must be open")
         return blocked(result, "closed", "PR closed; tests not run")
     if pr.get("draft"):
-        return blocked(result, "draft", "Awaiting a ready PR; tests not run")
+        return blocked(result, "draft", "Draft: mark ready, then post /ci with the full head SHA")
     if (
         event_name == "pull_request_target"
         and event.get("action") == "edited"
@@ -701,11 +693,12 @@ def execution_guard(authorization: dict, api=github_api) -> bool:
             return (
                 authorization["test_kind"] == "functional"
                 and authorization["event_name"] == "workflow_dispatch"
-                and authorization["base_ref"] == BRANCH
-                and authorization.get("golden_capture_ref") in policy.BRANCHES
-                and authorization["target_sha"] == capture_sha
+                and authorization["base_ref"] in policy.REFS
+                and authorization["base_ref"] == f"refs/heads/{authorization['golden_capture_ref']}"
+                and authorization["target_sha"] == authorization["control_sha"] == capture_sha
                 and str(authorization["run_id"]) == os.environ.get("GITHUB_RUN_ID")
                 and str(authorization["run_attempt"]) == os.environ.get("GITHUB_RUN_ATTEMPT")
+                and base_is_current(capture_sha, api, authorization["base_ref"])
             )
         if authorization.get("sync_request"):
             return sync_is_current(authorization["sync_request"], api)

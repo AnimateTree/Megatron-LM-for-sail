@@ -26,6 +26,12 @@ You should always make a best effort to avoid copying code from other
 - Applicable license(s):
 - Required copyright notices and attribution, and where they are retained or added:
 
+## SAIL PPU checks for main and dev
+
+- Start as a draft. Resolve conflicts and check any automatic CPU results before marking **Ready for review**.
+- For a ready PR from this repository, ask a maintainer with write access to post `/ci <full head SHA>` as a new, single-line PR comment. Use the latest 40-character commit SHA. Repeat after each new commit.
+- The default run checks Quick UT and numeric L0 FT. Set scope labels before posting. Drafts and forks cannot run PPU jobs. [SAIL CI guide](https://github.com/flytiger-eco/Megatron-LM-for-sail/blob/main/docs/developer/ppu-ci.en.md)
+
 ## Contribution process
 
 ### Pre-checks
@@ -37,7 +43,7 @@ You should always make a best effort to avoid copying code from other
 - [ ] I have added relevant documentation
 - [ ] I have run the [autoformatter.sh](https://github.com/NVIDIA/Megatron-LM/blob/main/tools/autoformat.sh) on my PR
 
-### Code review
+### Upstream code review (NVIDIA/Megatron-LM only)
 
 Feel free to message or comment `@NVIDIA/mcore-oncall` to help accelerate your merge into main. The less complex your PR is, the faster it will be approved and merged!
 
@@ -58,7 +64,7 @@ post `/ci <sha>` for you. See [How to Submit a PR](https://github.com/NVIDIA/Meg
 3. Review groups are requested based on your changes.
    - Some PRs may jump straight to step 2. This is determined by `.github/CODEOWNERS`.
 
-:warning: Only mark as ready once merge-conflicts are resolved and the CI is passing.
+:warning: For NVIDIA/Megatron-LM, only mark as ready once merge conflicts are resolved and CI is passing.
 Final Review might get declined if these requirements are not fulfilled.
 
 #### Step 2: Final Review

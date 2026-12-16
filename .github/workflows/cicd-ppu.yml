@@ -38,6 +38,15 @@ on:
         type: choice
         options: [assets, regression]
         default: assets
+      functional_capture_ref:
+        description: Optional M890 golden capture. Match the workflow branch and use regression, L0 or all, repeat 1
+        type: choice
+        options: [none, main, dev]
+        default: none
+      functional_capture_sha:
+        description: Full current SHA of the workflow branch for capture only
+        type: string
+        default: ''
       functional_scope:
         description: Exact upstream DEV tier, the mr tier, the deduplicated active L0-L3 union, or auto (L1 nightly cadence for regression, all for assets)
         type: choice
@@ -274,7 +283,7 @@ jobs:
       request_inputs: ${{ toJSON(inputs) }}
       control_image: ${{ needs.control-environment.outputs.control_image }}
   pr-result:
-    needs: [authorize, pr-pending, execute]
+    needs: [authorize, pr-pending, control-environment, execute]
     if: >-
       always() && needs.authorize.result == 'success' &&
       needs.authorize.outputs.allowed == 'true' && needs.authorize.outputs.pr_number != '0'
@@ -300,8 +309,14 @@ jobs:
           CANCELLED: ${{ steps.cancellation.outputs.cancelled == 'true' || needs.execute.result == 'cancelled' }}
           PENDING_RESULT: ${{ needs.pr-pending.result }}
           STATE: ${{ needs.pr-pending.result == 'success' && needs.execute.result == 'success' && needs.execute.outputs.execution_success == 'true' && 'success' || 'failure' }}
+          FAILED_STAGE: ${{ needs.control-environment.result == 'failure' && 'control-environment' || needs.execute.outputs.failed_stage }}
           DESCRIPTION: PPU ${{ needs.execute.outputs.scope }} check finished; gate ${{ needs.execute.outputs.threshold_percent }}%${{ needs.execute.outputs.functional_label && format('; {0}', needs.execute.outputs.functional_label) || '' }}
         run: |
+          if [[ -n "$FAILED_STAGE" ]]; then
+            DESCRIPTION="PPU failed at $FAILED_STAGE. See the run summary."
+          elif [[ "$STATE" == failure ]]; then
+            DESCRIPTION="PPU did not complete all required checks. See the run summary."
+          fi
           if [[ "$CANCELLED" == true ]]; then
             python3 -I .ppu-ci/control/ppu_pr_authorize.py status --state error --cancelled --description 'PPU run cancelled; revalidate'
           elif [[ "$PENDING_RESULT" != success ]]; then

@@ -202,6 +202,47 @@ def test_combined_functional_job_requires_successful_unit_tests():
     }
 
 
+@pytest.mark.parametrize(
+    "failure", ["", "functional-assets", "runtime-environment", "unit-tests", "functional-tests"]
+)
+def test_combined_summary_reports_failure_and_preserves_gate(tmp_path, failure):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ppu-execute.yml").read_text())
+    script = workflow["jobs"]["result"]["steps"][0]["run"]
+    summary, outputs = tmp_path / "summary", tmp_path / "outputs"
+    stages = {
+        "configure": "CONFIGURE_RESULT",
+        "functional-assets": "ASSETS_RESULT",
+        "admit-build": "ADMISSION_RESULT",
+        "runtime-environment": "RUNTIME_RESULT",
+        "build": "BUILD_RESULT",
+        "unit-tests": "UT_RESULT",
+        "functional-tests": "FT_RESULT",
+    }
+    env = {
+        "GITHUB_STEP_SUMMARY": str(summary),
+        "GITHUB_OUTPUT": str(outputs),
+        "UT_ENABLED": "true",
+        "TEST_KIND": "combined",
+        "FUNCTIONAL_SUCCESS": "false" if failure else "true",
+        "TARGET_SHA": "a" * 40,
+        "CONTROL_SHA": "b" * 40,
+        "ARTIFACT_PREFIX": "sync-dev-",
+    }
+    outcome = "success"
+    for stage, key in stages.items():
+        env[key] = "failure" if stage == failure else outcome
+        if stage == failure:
+            outcome = "skipped"
+    run = subprocess.run(["bash", "-eo", "pipefail", "-c", script], env=env)
+    assert run.returncode == int(bool(failure))
+    assert outputs.read_text().splitlines() == [
+        f"failed_stage={failure}",
+        f"execution_success={str(not failure).lower()}",
+    ]
+    for stage, key in stages.items():
+        assert f"| {stage} | {env[key]} |" in summary.read_text()
+
+
 @pytest.mark.parametrize("branch", BRANCHES)
 @pytest.mark.parametrize("kind", ["smoke", "combined"])
 def test_manual_dispatch_cannot_request_a_test_only_combined_route(branch, kind):
@@ -245,6 +286,25 @@ def dev_context(ctx, control):
         caller_sha=ctx["sha"],
         control_sha=control,
     )
+
+
+def test_direct_dev_capture_uses_current_dev_control(monkeypatch):
+    github = FakeGitHub()
+    sha = github.base_ref_sha
+    ctx = dev_context(dict(context(ref=auth.DEV_REF), sha=sha), sha)
+    inputs = {
+        "test_kind": "functional",
+        "functional_mode": "regression",
+        "functional_capture_ref": "dev",
+        "functional_capture_sha": sha,
+    }
+    result = auth.authorize_dev({}, inputs, ctx, api=github)
+    assert result["golden_capture_sha"] == result["control_sha"] == sha
+    monkeypatch.setenv("GITHUB_RUN_ID", ctx["run_id"])
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", ctx["run_attempt"])
+    assert auth.execution_guard(result, github)
+    github.base_ref_sha = "9" * 40
+    assert not auth.execution_guard(result, github)
 
 
 @pytest.mark.parametrize("event_name", ["push", "workflow_dispatch"])

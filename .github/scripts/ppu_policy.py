@@ -87,11 +87,9 @@ def validate_route(event_name: str, ref: str, inputs: dict) -> str:
         return kind
     if event_name != "workflow_dispatch" or ref not in REFS:
         raise ValueError("Functional tests require manual dispatch on a trusted branch")
-    if ref != "refs/heads/main" and (
-        inputs.get("functional_capture_ref", "none") != "none"
-        or inputs.get("functional_capture_sha")
-    ):
-        raise ValueError("Golden capture requires the trusted main workflow")
+    capture_ref = inputs.get("functional_capture_ref", "none")
+    if capture_ref != "none" and ref != f"refs/heads/{capture_ref}":
+        raise ValueError("Run golden capture on the same branch as functional_capture_ref")
     if any(inputs.get(key) for key in ("pr_number", "pr_sha", "pr_base_sha")):
         raise ValueError("Functional tests cannot authorize or publish PR status")
     unit_defaults = {
