@@ -23,7 +23,7 @@ class TEMXFP8MegaMoE(MegakernelBackend):
             and config.gated_linear_unit
             and config.activation_func is F.silu
             and config.tensor_model_parallel_size == 1
-            and ep_group.size() == 1
+            and ep_group.size() in (1, 8)
             and config.moe_expert_capacity_factor is None
             and not config.add_bias_linear
             and not config.moe_apply_probs_on_input
@@ -37,11 +37,13 @@ class TEMXFP8MegaMoE(MegakernelBackend):
             and not config.fp8_param
         ):
             raise ValueError(
-                "te_mxfp8 requires eager TP1/EP1 dropless bias-free SwiGLU, "
+                "te_mxfp8 requires eager TP1/EP1 or EP8 dropless bias-free SwiGLU, "
                 "MXFP8 E4M3 and split BF16 expert weights"
             )
         self._experts = weakref.ref(routed_experts)
         self.count = num_local_experts
+        self.ep_group = ep_group if ep_group.size() > 1 else None
+        self.global_experts = num_local_experts * ep_group.size()
         self.topk = config.moe_router_topk
         self.clamp = config.activation_func_clamp_value
 
@@ -50,7 +52,7 @@ class TEMXFP8MegaMoE(MegakernelBackend):
 
         experts = self._experts()
         x = hidden_states.reshape(-1, hidden_states.size(-1))
-        routes = routing_map.reshape(x.size(0), self.count)
+        routes = routing_map.reshape(x.size(0), self.global_experts)
         if routes.dtype != torch.bool:
             raise TypeError("Expected MCore's boolean routing map")
         # Preserve selected zero probabilities. Routing IDs come from the mask.
@@ -60,5 +62,7 @@ class TEMXFP8MegaMoE(MegakernelBackend):
         weights = probs.reshape_as(routes).gather(1, ids).float() * live
         fc1 = [getattr(experts.linear_fc1, f"weight{i}") for i in range(self.count)]
         fc2 = [getattr(experts.linear_fc2, f"weight{i}") for i in range(self.count)]
-        result = mxfp8_mega_moe(x, ids.int(), weights, fc1, fc2, clamp_value=self.clamp)
+        result = mxfp8_mega_moe(
+            x, ids.int(), weights, fc1, fc2, ep_group=self.ep_group, clamp_value=self.clamp
+        )
         return result.view_as(hidden_states)

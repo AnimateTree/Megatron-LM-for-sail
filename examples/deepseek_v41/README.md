@@ -502,6 +502,54 @@ layout and `--moe-megakernel-backend te_mxfp8` for TP=EP=1 dropless experts.
 Megatron owns routing, the shared expert and optimizer state in both cases.
 These runs check training on one device with reduced expert counts.
 
+## V900 single-node EP8 training
+
+Use eight V900s on one host and a V900 build of Transformer Engine with
+source-quantized MXFP8 MegaMoE, RTC FP32 gradient accumulation and the
+`v900_indexer` extension. The existing `chain`, `wide` and `schedule` commands
+keep their single-device behavior.
+
+```bash
+bash examples/deepseek_v41/pretrain_v900.sh ep8 3
+```
+
+This synthetic-data recipe uses six decoder blocks in order (SWA, Full r2,
+Reuse r2, Full r1, Reindex r1, Reuse r1). It sets TP, PP and CP to 1, runs
+EP8 with 48 experts and Top-6, and forces balanced routing. Each rank runs
+one 4,096-token sequence per microbatch. Set `GA` to change the number of
+microbatches per step. Global batch size is `8 * GA`. No CPU offload or
+activation recomputation is requested.
+
+The EP8 recipe defaults to the following options. Set overrides on every
+rank before starting the job.
+
+| Variable | EP8 value | Purpose |
+| --- | --- | --- |
+| `V41_P0` | `both` | Fuse sparse indexer loss and shared-KV attention. `index` and `attn` enable one independently. `native` restores the native pair. |
+| `V41_QSA_BWD` | `1` | Use the Triton gather backward with 64-slot aligned rows. |
+| `V41_PARTIAL_ROPE` | `1` | Process the 64 rotary channels and copy the remaining 448 channels in one kernel. |
+| `V41_MHC_TRITON` | `1` | Use four-stream single-pass BF16 mHC at hidden size 5,120. |
+| `NVTE_MOE_MX_FUSION`, `NVTE_MOE_MX_SOURCE` | `two`, `1` | Quantize at the source and exchange MXFP8 panels across the EP group. |
+| `NVTE_V900_MAIN_GRAD`, `NVTE_V900_INDEXER` | `1`, `1` | Accumulate eligible weight gradients into FP32 and reduce MXFP8 indexer scores in TE. |
+
+To reproduce the longer accumulation run, install a V900 FlashMLA build
+exporting `flash_mla_sparse_fwd` with FP32 output for D512 (either the
+standalone `v41_flashmla` binding or `flash_mla`), and the `deep_select`
+Python extension. The command below enables these optional dependencies
+and the K48 weight-gradient kernel. The regular EP8 command above does not
+require FlashMLA or DeepSelect.
+
+```bash
+GA=32 V41_FLASHMLA=1 V41_DEEPSELECT=1 V41_ATTN_BWD=1 NVTE_V900_MX_DW_K48=1 \
+  bash examples/deepseek_v41/pretrain_v900.sh ep8 3
+```
+
+The fused loss operates on the original indexer projections. DeepSelect
+only chooses the hard indices. The sparse path requires SBHD, CP1 and
+micro-batch 1. Repeated shared keys can accumulate in different orders via
+FP32 atomics, so this path rejects deterministic mode. These short runs
+exercise forward, backward and optimizer updates with mock inputs.
+
 ## MXFP8 configuration
 
 Model precision and indexer precision are independent. For the validated MXFP8
