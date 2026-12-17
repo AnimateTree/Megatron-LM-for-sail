@@ -112,6 +112,7 @@ _PRE_WARPS = 4
 class _Mix(torch.autograd.Function):
     @staticmethod
     def forward(ctx, a, r, p, x):
+        """Mix the residual streams and add the scaled branch output."""
         d = r.size(-1)
         n = x.numel() // d
         y = torch.empty_like(r, dtype=x.dtype)
@@ -121,6 +122,7 @@ class _Mix(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
+        """Reduce the 4 × 4 matrix and branch coefficient gradients across hidden tiles."""
         a, r, p, x = ctx.saved_tensors
         d = r.size(-1)
         n = x.numel() // d
@@ -137,6 +139,7 @@ class _Mix(torch.autograd.Function):
 class _Aggregate(torch.autograd.Function):
     @staticmethod
     def forward(ctx, r, pre):
+        """Combine the four input streams using the per-token pre-mix coefficients."""
         s, b, _, d = r.shape
         y = torch.empty((s, b, d), dtype=r.dtype, device=r.device)
         _mhc_aggregate_fwd[(s * b, d // _PRE_TILE)](r, pre, y, d, _PRE_TILE, num_warps=_PRE_WARPS)
@@ -145,6 +148,7 @@ class _Aggregate(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
+        """Propagate stream gradients and reduce the four pre-mix gradients per token."""
         r, pre = ctx.saved_tensors
         s, b, _, d = r.shape
         chunks = d // _PRE_TILE

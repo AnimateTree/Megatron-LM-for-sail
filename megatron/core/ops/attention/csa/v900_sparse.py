@@ -320,6 +320,7 @@ def _flashmla_forward(q, kv, sink, ids, scale):
 class _SparseAttention(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, kv, sink, ids, scale):
+        """Compute shared-KV attention and save the log normalizer for backward."""
         t, h, d = q.shape
         k = ids.size(1)
         ctx.qsa = os.getenv('V41_QSA_BWD', '0') == '1'
@@ -356,6 +357,7 @@ class _SparseAttention(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, do, _dlse):
+        """Accumulate query, shared-KV and sink gradients over the selected entries."""
         q, kv, sink, ids, out, lse = ctx.saved_tensors
         do = do.contiguous()
         t, h, d = q.shape
@@ -544,6 +546,7 @@ def _kl_and_grad(
 class _SparseLoss(torch.autograd.Function):
     @staticmethod
     def forward(ctx, iq, ik, w, q, kv, lse, ids, starts, visible, scale, coeff):
+        """Compute the sparse KL loss and save its derivative with respect to scores."""
         t, width = ids.shape
         scores = torch.empty_like(ids, dtype=torch.float32)
         target = torch.empty_like(scores)
@@ -571,7 +574,8 @@ class _SparseLoss(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
-        from megatron.core.transformer.experimental_attention_variant.csa_utils.csa2_indexer import (
+        """Route score gradients to the indexer query, key and head weights."""
+        from ....transformer.experimental_attention_variant.csa_utils.csa2_indexer import (
             _score_backward_kernel,
         )
 

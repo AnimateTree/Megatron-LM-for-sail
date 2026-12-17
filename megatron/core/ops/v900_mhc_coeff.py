@@ -118,6 +118,7 @@ def _mhc_coeff_bwd(
 class _MHCCoefficients(torch.autograd.Function):
     @staticmethod
     def forward(ctx, projected, alpha_pre, alpha_post, alpha_res, bias, h_eps, iterations, eps):
+        """Generate the pre, post and residual coefficients for each token."""
         shape = projected.shape[:-1]
         t = projected.numel() // 24
         pre = projected.new_empty((*shape, 4))
@@ -150,6 +151,7 @@ class _MHCCoefficients(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dpre, dpost, dres):
+        """Differentiate the coefficient activations and Sinkhorn iterations."""
         x, a, b, c, pre, post, res, states = ctx.saved_tensors
         t, h_eps, iterations, eps, block = ctx.args
         dx = torch.empty_like(x)

@@ -73,12 +73,14 @@ def _apply(x, cos, sin, inverse, backward):
 class _PartialRoPE(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, cos, sin, inverse):
+        """Rotate the suffix and copy the remaining channels in the same pass."""
         ctx.save_for_backward(cos, sin)
         ctx.inverse = inverse
         return _apply(x, cos, sin, inverse, False)
 
     @staticmethod
     def backward(ctx, dy):
+        """Apply the transposed rotation to the incoming gradient."""
         return _apply(dy, *ctx.saved_tensors, ctx.inverse, True), None, None, None
 
 

@@ -346,6 +346,7 @@ class _SinglePassProjectionRMS(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, hidden_states: Tensor, weight: Tensor, eps: float) -> Tensor:
+        """Save only the projection inputs and statistics needed by backward."""
         normalized, projected, inv_rms = _single_pass_projection_rms_forward(
             hidden_states, weight, eps
         )
@@ -364,6 +365,7 @@ class _SinglePassProjectionRMS(torch.autograd.Function):
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad_output: Optional[Tensor]):
+        """Compute the requested gradients and restore the original weight dtype."""
         if grad_output is None:
             return None, None, None
         hidden_states, weight, projected, inv_rms = ctx.saved_tensors

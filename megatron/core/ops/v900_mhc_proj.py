@@ -106,6 +106,7 @@ def _mhc_proj_dw(X, G, DW, N: tl.constexpr, D: tl.constexpr, K: tl.constexpr, BN
 class _Projection(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, w, eps):
+        """Compute the 24 projection values and inverse RMS from the same input tiles."""
         n, d = x.numel() // x.size(-1), x.size(-1)
         b, k = 32, 256
         parts = torch.empty((d // k, n, 25), device=x.device, dtype=torch.float32)
@@ -120,6 +121,7 @@ class _Projection(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
+        """Use the saved normalization terms for the input and weight gradients."""
         x, w, y, r = ctx.saved_tensors
         n, d = len(r), x.size(-1)
         dx = torch.empty_like(x)
@@ -133,6 +135,7 @@ class _Projection(torch.autograd.Function):
 
 
 def mhc_project(x, w, eps):
+    """Project four concatenated BF16 streams into 24 FP32 mHC logits per token."""
     if not (
         x.ndim == 3
         and x.shape[-1] == 20480
