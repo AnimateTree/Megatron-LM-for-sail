@@ -543,6 +543,28 @@ class SequencePackingPlan:
     dynamic_cp: bool
     preserves_microbatches: bool = False
 
+    def validate_pack_coverage(self, sample_ids: set[int], *, feature: str) -> None:
+        """Require at least one matching sample in every pack before routing payloads.
+
+        For example, sharded vision layers may require every rank to run the
+        vision encoder in every round. Callers derive the matching IDs from the
+        same global sample descriptors on all ranks. No collective is needed.
+
+        Args:
+            sample_ids: Global IDs of samples that activate the required feature.
+            feature: Name of the feature to include in diagnostics.
+
+        Raises:
+            ValueError: A rank has an empty pack or no matching sample.
+        """
+        for round_index, stage in enumerate(self.assignments):
+            for rank, pack in enumerate(stage):
+                if sample_ids.isdisjoint(pack):
+                    raise ValueError(
+                        f"{feature} requires a matching sample in every pack, "
+                        f"missing in round {round_index}, DPxCP rank {rank}."
+                    )
+
     def cp_group(
         self, round_index: int, pg_collection: ProcessGroupCollection
     ) -> torch.distributed.ProcessGroup:

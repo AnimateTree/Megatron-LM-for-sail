@@ -142,3 +142,17 @@ def test_logical_microbatch_defers_to_native_scheduler_with_a_sequence_limit():
     assert not plan.preserves_microbatches
     native = build_sequence_packing_plan([(i, 4) for i in range(4)], cfg, pg_collection=pg)
     assert plan.assignments == native.assignments
+
+
+def test_pack_coverage_accepts_mixed_packs_and_cp_replicas():
+    """One matching sample covers the whole pack, including all CP replicas."""
+    plan = SequencePackingPlan((((11, 40), (11, 40), (7,), (20, 9)),), True)
+    plan.validate_pack_coverage({40, 7, 20}, feature="vision")
+
+
+@pytest.mark.parametrize("uncovered", [(), (100, 101)])
+def test_pack_coverage_detects_missing_feature_on_remote_rank(uncovered):
+    """Every caller must see the first missing pack, even in a later round."""
+    plan = SequencePackingPlan((((5,), (5,)), ((18,), uncovered)), True)
+    with pytest.raises(ValueError, match="vision.*round 1, DPxCP rank 1"):
+        plan.validate_pack_coverage({5, 18}, feature="vision")
