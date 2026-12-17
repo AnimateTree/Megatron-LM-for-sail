@@ -19,6 +19,7 @@ import pytest
 import torch
 
 import megatron.training.training as training_module
+from megatron.core.models.engram import EngramConfig
 from megatron.core.models.hybrid.hybrid_layer_specs import gdp_stack_spec
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexer, DSAttention
@@ -1539,6 +1540,63 @@ def _make_qsa_hybrid_args(*, pattern="Q", qsa_indexer_loss_coeff=0.01):
     args.transformer.qsa_indexer_compress_ratio = 4
     args.transformer.qsa_indexer_loss_coeff = qsa_indexer_loss_coeff
     return args
+
+
+class TestHybridResidualAndMemoryFlops:
+    """Check useful projection and convolution work independently of the backend."""
+
+    @pytest.mark.parametrize("pattern,depth", [("*-|*-", 0), ("*-|*-/*-/*-", 2)])
+    def test_gated_residual(self, pattern, depth):
+        model = _make_hybrid_config()
+        model.hybrid_layer_pattern = pattern
+        cfg = model.transformer
+        cfg.mtp_num_layers = depth
+        cfg.hc_lowrank = 32
+        cfg.mhc_num_residual_streams = 3
+        baseline = _flops(model, 2)
+        cfg.enable_mhc_connections = True
+        assert _flops(model, 2) == baseline  # Standard mHC uses different projections.
+        cfg.mhc_connection_variant = "gated_residual"
+        layers = 4 + 2 * depth
+        # Each sublayer has down, up and write projections. Exits only read.
+        read = 2 * (3 * 512) * 32
+        write = (3 * 512) * 3
+        expected = 6 * 2048 * (layers * (read + write) + (1 + depth) * read)
+        assert _flops(model, 2) - baseline == expected
+
+    @pytest.mark.parametrize(
+        "offload,frozen,passes", [(True, False, 2), (False, True, 2), (False, False, 3)]
+    )
+    @pytest.mark.parametrize("streams", [1, 4])
+    def test_engram(self, offload, frozen, passes, streams):
+        model = _make_hybrid_config()
+        model.hybrid_layer_pattern = "*-*-"
+        cfg = model.transformer
+        if streams > 1:
+            cfg.enable_mhc_connections = True
+            cfg.mhc_num_residual_streams = streams
+            cfg.mhc_connection_variant = "gated_residual"
+        packed = dict(total_real_tokens_in_batch=17, seqlen_squared_sum_in_batch=9**2 + 8**2)
+        baseline = _flops(model, 2, **packed)
+        model.engram_config = EngramConfig(
+            variant="qwen",
+            layer_ids=(1, 3),
+            global_vocab_sizes=(1024, 1024),
+            max_ngram_order=3,
+            num_hash_heads=4,
+            memory_dim=64,
+            kernel_size=3,
+            hash_seed=1,
+            boundary_token_id=0,
+            unigram_vocab_size=32000,
+            cpu_offload=offload,
+            freeze_embedding=frozen,
+        )
+        # Two memory layers, two n-gram orders, one shared value and one key per stream.
+        projections = (2 * 64) * (512 + streams * 512)
+        convolution = 3 * streams * 512
+        expected = 2 * 17 * 2 * (passes * projections + 3 * convolution)
+        assert _flops(model, 2, **packed) - baseline == expected
 
 
 class TestQSAHybrid:

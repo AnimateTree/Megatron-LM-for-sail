@@ -1100,13 +1100,40 @@ def num_floating_point_operations(
                 * mtp_depths
                 * (3 * transformer_cfg.hidden_size + 2 * transformer_cfg.hidden_size**2)
             )
-        forward += (
-            2
-            * total_real_tokens_in_batch
-            * transformer_cfg.hidden_size
-            * vocab_size
-            * (1 + mtp_depths)
+        hidden = transformer_cfg.hidden_size
+        streams = (
+            transformer_cfg.mhc_num_residual_streams
+            if transformer_cfg.enable_mhc_connections
+            else 1
         )
+        stream_width = hidden * streams
+        if (
+            transformer_cfg.enable_mhc_connections
+            and transformer_cfg.mhc_connection_variant == "gated_residual"
+        ):
+            # Each hybrid sublayer reads through down/up projections and writes through
+            # a per-stream gate. The decoder and each MTP exit only read.
+            sublayers = sum(counts.values())
+            reads = sublayers + 1 + mtp_depths
+            forward += (
+                2
+                * total_real_tokens_in_batch
+                * stream_width
+                * (reads * 2 * transformer_cfg.hc_lowrank + sublayers * streams)
+            )
+
+        engram = getattr(model_config, "engram_config", None)
+        if engram is not None:
+            # One key per residual stream and one shared value. Frozen tables need
+            # forward and weight gradients only. The depthwise convolution still trains.
+            tokens = total_real_tokens_in_batch * len(engram.layer_ids)
+            projection_passes = 2 if engram.freeze_embedding else 3
+            expanded += (
+                2 * tokens * engram.total_memory_dim * (stream_width + hidden) * projection_passes
+            )
+            forward += 2 * tokens * stream_width * engram.kernel_size
+
+        forward += 2 * total_real_tokens_in_batch * hidden * vocab_size * (1 + mtp_depths)
         return 3 * forward + expanded
 
     def transformer_flops():
