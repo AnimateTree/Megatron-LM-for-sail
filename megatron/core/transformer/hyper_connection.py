@@ -481,6 +481,7 @@ class HyperConnectionModule(MegatronModule):
         # _projection_and_get_norm — and therefore _proj_rms_op — is only ever
         # reached on the unfused path.
         self._proj_rms_op = native_proj_rms
+        self._h_aggregate_op: Callable[[Tensor, Tensor], Tensor]
 
         if config.use_fused_mhc:
             from megatron.core.fusions.fused_mhc_kernels import (
@@ -511,9 +512,7 @@ class HyperConnectionModule(MegatronModule):
                 self._single_pass_cutile_proj_rms = single_pass_cutile_proj_rms_enabled(backend)
         else:
             self._sinkhorn_op = native_sinkhorn
-            self._h_aggregate_op = (
-                get_mhc_aggregate(config) if self._v900_mhc else native_h_aggregate
-            )
+            self._h_aggregate_op = get_mhc_aggregate(config) or native_h_aggregate
             self._h_post_bda_op = native_h_post_bda
             self._proj_rms_compute_h_op = None
 

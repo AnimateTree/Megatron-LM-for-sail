@@ -1145,6 +1145,7 @@ class CSA2Indexer(MegatronModule):
                 and os.getenv("V41_DEEPSELECT") == "1"
                 and thd_layout is None
                 and self.topk == 512
+                and selection_scores is not None
                 and selection_scores.shape[-1] in (2048, 4096)
             ):
                 from transformer_engine.pytorch.cpp_extensions.v900_indexer import select
