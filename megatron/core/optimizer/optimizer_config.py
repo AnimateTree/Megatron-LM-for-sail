@@ -420,6 +420,9 @@ class OptimizerConfig:
     optimizer_cpu_offload: bool = False
     """If True, offload optimizer states tensor and compute to CPU."""
 
+    optimizer_streamed_adamw: bool = False
+    """Use the Megatron-FSDP v1 benchmark optimizer with chunked FP32 AdamW state."""
+
     optimizer_offload_fraction: float = 0.0
     """Specifies the fraction of optimizer states to offload from GPU memory to CPU."""
 
@@ -470,6 +473,19 @@ class OptimizerConfig:
 
     def __post_init__(self):
         """Check the validity of the config."""
+
+        if self.optimizer_streamed_adamw and not (
+            self.optimizer_cpu_offload
+            and self.use_distributed_optimizer
+            and self.use_precision_aware_optimizer
+            and self.optimizer == "adam"
+            and self.decoupled_weight_decay
+            and not self.optimizer_cuda_graph
+        ):
+            raise ValueError(
+                "StreamedAdamW requires precision-aware distributed AdamW with CPU offload "
+                "and no optimizer CUDA graph."
+            )
 
         if self.optimizer == 'sinkhorn':
             raise ValueError("Use optimizer='muon' with muon_use_sinkhorn=True")

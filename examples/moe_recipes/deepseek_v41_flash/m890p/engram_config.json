@@ -1,0 +1,17 @@
+{
+  "layer_ids": [
+    1,
+    14
+  ],
+  "num_embeddings": [
+    384006168,
+    384016682
+  ],
+  "max_ngram_size": 4,
+  "vocab_size": 16000000,
+  "n_heads": 8,
+  "head_dim": 256,
+  "pad_token_id": 2,
+  "compressed_vocab_size": 99092,
+  "communication_backend": "nccl"
+}

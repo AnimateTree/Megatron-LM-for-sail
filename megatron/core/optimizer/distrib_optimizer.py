@@ -36,6 +36,7 @@ except ImportError:
         HAVE_APEX_OR_TE = False
 
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
+from megatron.core.optimizer.cpu_offloading.streamed_adamw import StreamedAdamW
 
 from .. import tensor_parallel
 from ..config_logger import has_config_logger_enabled, log_config_to_disk
@@ -818,6 +819,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         assert (
             isinstance(optimizer, (Adam, torch.optim.AdamW, HybridDeviceOptimizer))
+            or (self.ddp_config.use_megatron_fsdp and isinstance(optimizer, StreamedAdamW))
             or optimizer is None
             or init_state_fn is not None
         ), (
@@ -1795,6 +1797,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         assert (
             self.ddp_config.use_megatron_fsdp
         ), "fsdp_dtensor sharding type is only supported with Megatron FSDP."
+
+        if isinstance(self.optimizer, StreamedAdamW):
+            raise NotImplementedError("StreamedAdamW has no distributed optimizer checkpoint format.")
 
         # Initialize optimizer states with dummy values if loading.
         if is_loading:

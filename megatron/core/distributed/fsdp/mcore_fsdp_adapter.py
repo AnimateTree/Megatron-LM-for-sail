@@ -1210,6 +1210,13 @@ def _get_hsdp_tp_mesh(outer_fsdp_dp_group, dp_cp_group, tp_group, ep_size=1):
 
 
 def _get_dp_tp_mesh(dp_cp_group, tp_group, ep_size=1):
+    # For a singleton axis, the other group already enumerates the whole local
+    # mesh in device order. Global arange also includes other pipeline stages.
+    if tp_group is not None and tp_group.size() == 1:
+        return torch.tensor(dist.get_process_group_ranks(dp_cp_group)).reshape(-1, 1)
+    if tp_group is not None and dp_cp_group.size() == 1:
+        return torch.tensor(dist.get_process_group_ranks(tp_group)).reshape(1, -1)
+
     assert HAVE_EINOPS, "einops is not installed. Please install it with `pip install einops`."
     world_size = dist.get_world_size()
 

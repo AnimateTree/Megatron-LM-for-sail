@@ -521,7 +521,8 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
     args = get_args()
     config = core_gpt_dataset_config_from_args(args)
 
-    is_packed_sequence = False
+    # Intermediate pipeline stages also consume cu_seqlens for document masking.
+    is_packed_sequence = args.dataloader_inter_document_masking
     if args.sft:
         dataset_type = SFTDataset
         is_packed_sequence = True  # SFT always uses packed sequence
@@ -665,3 +666,6 @@ if __name__ == "__main__":
         forward_step,
         store=store,
     )
+    # Release communicators on all ranks before interpreter teardown.
+    if torch.distributed.is_initialized():
+        torch.distributed.destroy_process_group()

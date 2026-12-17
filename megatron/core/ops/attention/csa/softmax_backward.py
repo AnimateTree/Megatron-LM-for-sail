@@ -49,10 +49,10 @@ def _normalize(
     tl.store(SP + token * H + head, -(sink_exp / denominator) * delta)
 
 
-def fused_attention_gradients(q, kv, d_out, sink, indices, scale, lengths):
+def fused_attention_gradients(q, kv, d_out, sink, indices, scale, lengths, *, compact=False):
     """FP32 library GEMMs with one fused probability/score-gradient kernel.
 
-    Return the same per-edge gradients as the existing native KV-fusion path.
+    In compact mode return (dq, dk + dv, None, dsink, indices) to save a scatter input.
     The caller owns repeated-index accumulation and final dtype conversion.
     """
     t, h, d = q.shape
@@ -61,11 +61,16 @@ def fused_attention_gradients(q, kv, d_out, sink, indices, scale, lengths):
     if lengths is not None:
         positions = torch.arange(r, device=indices.device)
         indices = indices.masked_fill(positions[None, :] >= lengths[:, None], -1)
-    selected = kv.float().index_select(0, indices.clamp_min(0).long().reshape(-1)).view(t, r, d)
-    query = q.float()
-    grad = d_out.float()
-    probability = torch.bmm(query, selected.transpose(1, 2))
-    dscore = torch.bmm(grad, selected.transpose(1, 2))
+    table = kv if compact else kv.float()
+    selected = table.index_select(0, indices.clamp_min(0).long().reshape(-1)).view(t, r, d)
+    if compact:
+        probability = torch.bmm(q, selected.transpose(1, 2), out_dtype=torch.float32)
+        dscore = torch.bmm(d_out, selected.transpose(1, 2), out_dtype=torch.float32)
+    else:
+        query = q.float()
+        grad = d_out.float()
+        probability = torch.bmm(query, selected.transpose(1, 2))
+        dscore = torch.bmm(grad, selected.transpose(1, 2))
     partial = torch.empty((t, h), dtype=torch.float32, device=q.device)
     _normalize[(t, h)](
         probability,
@@ -84,6 +89,15 @@ def fused_attention_gradients(q, kv, d_out, sink, indices, scale, lengths):
         triton.next_power_of_2(r),
         num_warps=4,
     )
+    if compact:
+        dq = torch.bmm(dscore, selected.float())
+        del selected
+        # K and V share the same rows. Concatenate along heads to compute
+        # dscore.T @ q + probability.T @ d_out in one FP32 BMM.
+        dkv = torch.bmm(
+            torch.cat((dscore, probability), 1).transpose(1, 2), torch.cat((q, d_out), 1).float()
+        )
+        return dq, dkv, None, partial.sum(0), indices
     dv = torch.bmm(probability.transpose(1, 2), grad)
     dq = torch.bmm(dscore, selected)
     del selected, probability

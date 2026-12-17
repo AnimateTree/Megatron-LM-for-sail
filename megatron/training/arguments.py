@@ -1915,6 +1915,12 @@ def validate_args(args, defaults={}):
         exit_interval=args.exit_interval,
     )
 
+    if args.optimizer_streamed_adamw:
+        if not (args.use_megatron_fsdp and args.megatron_fsdp_version == 1 and args.bf16):
+            raise ValueError("--optimizer-streamed-adamw requires BF16 and Megatron-FSDP v1.")
+        if (args.save and not args.no_save_optim) or (args.load and not args.no_load_optim):
+            raise ValueError("StreamedAdamW does not support saving or loading optimizer state.")
+
     # Optimizer CPU offload check
     if args.optimizer_cpu_offload:
         assert args.use_precision_aware_optimizer, (
@@ -2950,6 +2956,9 @@ def _add_training_args(parser):
                        help='Optimizer function. '
                             'Note: dist_muon is deprecated; use --optimizer muon '
                             'with --use-distributed-optimizer instead.')
+    group.add_argument('--optimizer-streamed-adamw', action='store_true',
+                       help='Stream FP32 AdamW updates over local Megatron-FSDP v1 shards. '
+                            'For benchmarks without optimizer checkpointing.')
     group.add_argument('--optimizer-cpu-offload', action='store_true',
                        help='Offload optimizer state to CPU')
     group.add_argument('--optimizer-cuda-graph', action='store_true',

@@ -8,8 +8,11 @@ import torch
 import triton
 import triton.language as tl
 
+from megatron.core.env_flags import env_flag
+
 _USE_FUSED_SOFTMAX = os.environ.get("MCORE_CSA_FUSED_SOFTMAX_BACKWARD") == "1"
-if _USE_FUSED_SOFTMAX:
+_USE_COMPACT_KV = env_flag("MCORE_CSA_BF16_KV_BACKWARD", False)
+if _USE_FUSED_SOFTMAX or _USE_COMPACT_KV:
     from .softmax_backward import fused_attention_gradients
 
 
@@ -24,19 +27,29 @@ def _accumulate_kv(
     ROWS: tl.constexpr,
     BLOCK_DIM: tl.constexpr,
 ):
-    edges = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    edges = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     columns = tl.arange(0, BLOCK_DIM)
     ids = tl.load(IDS + edges, mask=edges < EDGES, other=-1)
     mask = (edges[:, None] < EDGES) & (ids[:, None] >= 0) & (columns[None, :] < DIM)
     offsets = edges[:, None] * DIM + columns[None, :]
     dk = tl.load(DK + offsets, mask=mask, other=0)
-    dv = tl.load(DV + offsets, mask=mask, other=0)
-    targets = ids[:, None] * DIM + columns[None, :]
-    tl.atomic_add(DKV + targets, dk + dv, mask=mask, sem="relaxed")
+    if DV is not None:
+        dk += tl.load(DV + offsets, mask=mask, other=0)
+    targets = ids[:, None].to(tl.int64) * DIM + columns[None, :]
+    tl.atomic_add(DKV + targets, dk, mask=mask, sem="relaxed")
 
 
 def attention_gradients(q, kv, d_out, sink, indices, scale, lengths):
-    """Return the two FP32 KV contributions before destination-row accumulation."""
+    """Return per-edge gradients. With compact KV, the second contribution is None."""
+    if (
+        _USE_COMPACT_KV
+        and q.is_cuda
+        and q.shape[1:] == (64, 512)
+        and q.dtype == kv.dtype == d_out.dtype == torch.bfloat16
+        and q.shape[0] > 0
+        and 0 < indices.shape[-1] <= 8192
+    ):
+        return fused_attention_gradients(q, kv, d_out, sink, indices, scale, lengths, compact=True)
     if _USE_FUSED_SOFTMAX and 0 < indices.shape[-1] <= 8192 and q.shape[0] > 0:
         return fused_attention_gradients(q, kv, d_out, sink, indices, scale, lengths)
     if lengths is not None:

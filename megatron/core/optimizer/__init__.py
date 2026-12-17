@@ -539,7 +539,21 @@ def _get_megatron_optimizer_based_on_param_groups(
     # hence an empty param_groups. However, we still need to create an optimizer
     # for the purposes of grad stats reductions.
     if param_groups:
-        if config.optimizer_cpu_offload:
+        if config.optimizer_streamed_adamw:
+            from .cpu_offloading.streamed_adamw import StreamedAdamW
+
+            if not model_chunks[0].ddp_config.use_megatron_fsdp:
+                raise ValueError("StreamedAdamW requires local Megatron-FSDP shards.")
+            optimizer = StreamedAdamW(
+                param_groups,
+                offload_fraction=config.optimizer_offload_fraction,
+                lr=config.lr,
+                weight_decay=config.weight_decay,
+                betas=(config.adam_beta1, config.adam_beta2),
+                eps=config.adam_eps,
+            )
+            init_state_fn = None
+        elif config.optimizer_cpu_offload:
             if torch.__version__ < '2.3.0':
                 warnings.warn(
                     "CPU offload is recommended for PyTorch >= 2.3.0, "
@@ -751,6 +765,7 @@ def check_config_overrides_consistency(
             'overlap_param_gather_with_optimizer_step',
             'optimizer',
             'optimizer_cpu_offload',
+            'optimizer_streamed_adamw',
         ]
         for field_name in fields_to_check_for_consistency:
             base_field = getattr(config, field_name, None)
