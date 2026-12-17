@@ -1267,12 +1267,17 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                     raise ValueError("Loss mask must match the packed labels.")
                 supervised = supervised & (loss_mask != 0)
             indices = supervised.reshape(-1).nonzero(as_tuple=True)[0]
-            # An all-ignored pack still runs the native head and its autograd hooks.
-            if 0 < indices.numel() < labels.numel():
+            if indices.numel() < labels.numel():
                 projection_indices = indices
                 packed_shape = labels.shape
-                hidden_states = hidden_states.index_select(0, indices)
-                labels = labels.index_select(1, indices)
+                if indices.numel() == 0:
+                    # Keep the head and its backward hooks active on unsupervised CP shards.
+                    # A valid dummy target also works for fused cross entropy.
+                    hidden_states = hidden_states[:1]
+                    labels = torch.zeros_like(labels[:, :1])
+                else:
+                    hidden_states = hidden_states.index_select(0, indices)
+                    labels = labels.index_select(1, indices)
         output_layer_kwargs = dict(
             weight=output_weight, runtime_gather_output=runtime_gather_output
         )
@@ -1292,6 +1297,9 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             loss = self.compute_language_model_loss(labels, logits)
 
         if projection_indices is not None:
+            if projection_indices.numel() == 0:
+                # Discard the dummy loss while keeping a zero-gradient path to the head.
+                return loss.expand(packed_shape).clone().zero_()
             loss = (
                 loss.new_zeros(packed_shape.numel())
                 .index_copy(0, projection_indices, loss.reshape(-1))

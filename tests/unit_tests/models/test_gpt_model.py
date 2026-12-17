@@ -1133,21 +1133,29 @@ def test_gpt_builder_uses_experimental_mtp_spec_for_empty_decoder_stage():
     assert mock_get_mtp.call_args.args[1] is expected_spec
 
 
-@pytest.mark.parametrize("all_ignored", [False, True])
-@pytest.mark.parametrize("head_mode", ["eager", "chunk_wise", "full_iteration", "mxfp8"])
-def test_supervised_projection_retains_losses_and_gradients(all_ignored, head_mode, monkeypatch):
+@pytest.mark.parametrize("supervision", ["partial", "ignored", "masked"])
+@pytest.mark.parametrize("head_mode", ["eager", "fused", "chunk_wise", "full_iteration", "mxfp8"])
+def test_supervised_projection_retains_losses_and_gradients(supervision, head_mode, monkeypatch):
     from types import SimpleNamespace
 
     hidden = torch.arange(128, dtype=torch.float64).view(32, 1, 4).div(20).requires_grad_()
     weight = torch.arange(20, dtype=torch.float64).view(5, 4).div(20).requires_grad_()
     labels = torch.tensor([[1, -100, -100, -100]]).repeat(1, 8)
-    if all_ignored:
+    if supervision == "ignored":
         labels.fill_(-100)
+    loss_mask = (labels >= 0).float()
+    if supervision == "masked":
+        loss_mask.zero_()
     calls = []
+    weight_grads = []
+    weight.register_hook(weight_grads.append)
 
     def output(input_, **kwargs):
         calls.append(input_.shape[0])
-        return torch.nn.functional.linear(input_, weight), None
+        logits = torch.nn.functional.linear(input_, weight)
+        if head_mode == "fused":
+            return ce(kwargs["labels"], logits)
+        return logits, None
 
     def ce(target, logits):
         return torch.nn.functional.cross_entropy(
@@ -1170,11 +1178,14 @@ def test_supervised_projection_retains_losses_and_gradients(all_ignored, head_mo
         post_process=True,
         share_embeddings_and_output_weights=False,
         output_layer=output,
-        fuse_linear_cross_entropy=False,
+        fuse_linear_cross_entropy=head_mode == "fused",
         compute_language_model_loss=ce,
         _scale_logits=lambda x: x,
+        _scale_fused_cross_entropy_input=lambda x: x,
     )
-    if head_mode != "eager":
+    dynamic_head = head_mode in ("eager", "fused")
+    if not dynamic_head:
+
         def reject_nonzero(*args, **kwargs):
             pytest.fail("A captured or alignment-sensitive head attempted dynamic row selection")
 
@@ -1186,9 +1197,15 @@ def test_supervised_projection_retains_losses_and_gradients(all_ignored, head_mo
     for enabled in (False, True):
         cfg.project_only_supervised_tokens = enabled
         loss = GPTModel._postprocess(
-            model, hidden, None, None, labels, None, None, None, loss_mask=(labels >= 0).float()
+            model, hidden, None, None, labels, None, None, None, loss_mask=loss_mask
         )
-        outputs.append((loss, *torch.autograd.grad(loss.sum(), (hidden, weight))))
-    assert calls == [32, 8 if head_mode == "eager" and not all_ignored else 32]
+        assert loss.shape == labels.shape
+        if enabled and dynamic_head and supervision != "partial":
+            assert torch.count_nonzero(loss) == 0
+        masked_loss = loss * loss_mask
+        outputs.append((masked_loss, *torch.autograd.grad(masked_loss.sum(), (hidden, weight))))
+    projected_rows = 8 if supervision == "partial" else 1
+    assert calls == [32, projected_rows if dynamic_head else 32]
+    assert len(weight_grads) == 2
     for full, selected in zip(*outputs):
         torch.testing.assert_close(full, selected, atol=1e-12, rtol=1e-12)
