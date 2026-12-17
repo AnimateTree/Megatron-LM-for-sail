@@ -44,6 +44,7 @@ from megatron.core.transformer.moe.fused_a2a import (
 from megatron.core.transformer.moe.moe_utils import (
     COMPACT_ROUTE_PROBS_FLEX_BACKENDS,
     ProcessGroupCollection,
+    fused_permute_and_pad_with_probs,
     get_align_size_for_quantization,
     get_capacity,
     pad_routing_map,
@@ -1807,7 +1808,13 @@ class _DeepepManager(_DispatchManager):
             self.dispatched_routing_map, self.dispatched_probs = self._indices_to_multihot(
                 self.dispatched_indices, self.dispatched_probs
             )
-        if self.config.moe_router_padding_for_quantization:
+        align_size = get_align_size_for_quantization(self.config)
+        use_fused_permute_pad = (
+            self.permute_fusion
+            and align_size > 0
+            and fused_permute_and_pad_with_probs is not None
+        )
+        if self.config.moe_router_padding_for_quantization and not use_fused_permute_pad:
             self.dispatched_routing_map, self.tokens_per_expert = self._pad_routing_map(
                 self.dispatched_routing_map, self.tokens_per_expert
             )
@@ -1827,7 +1834,7 @@ class _DeepepManager(_DispatchManager):
             num_out_tokens=self.tokens_per_expert.sum().item(),
             fused=self.permute_fusion,
             tokens_per_expert=self.tokens_per_expert,
-            align_size=get_align_size_for_quantization(self.config),
+            align_size=align_size,
         )
         if self.router_dtype == "fp64":
             permuted_probs = permuted_probs.to(torch.float64)
