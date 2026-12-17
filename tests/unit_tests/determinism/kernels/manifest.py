@@ -27,7 +27,7 @@ DeepEP), and torch ops with a non-deterministic accumulation (``scatter_add_``,
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Tuple
 
 # PR label that lets a kernel change merge without touching its determinism test
@@ -103,6 +103,41 @@ K = "tests/unit_tests/determinism/kernels/"
 C = "tests/unit_tests/determinism/correctness/"
 
 KERNELS: Tuple[KernelEntry, ...] = (
+    KernelEntry(
+        name="v900_mhc_coeff",
+        sources=("megatron/core/ops/v900_mhc_coeff.py",),
+        tests=(K + "test_v900_mhc_coeff.py",),
+        kind="triton",
+        notes="Four-stream single-pass mHC training on V900.",
+    ),
+    KernelEntry(
+        name="v900_mhc_mix",
+        sources=("megatron/core/ops/v900_mhc_mix.py",),
+        tests=(K + "test_v900_mhc_mix.py",),
+        kind="triton",
+        notes="Four-stream single-pass mHC training on V900.",
+    ),
+    KernelEntry(
+        name="v900_mhc_proj",
+        sources=("megatron/core/ops/v900_mhc_proj.py",),
+        tests=(K + "test_v900_mhc_proj.py",),
+        kind="triton",
+        notes="Four-stream single-pass mHC training on V900.",
+    ),
+    KernelEntry(
+        name="v900_partial_rope",
+        sources=("megatron/core/ops/attention/csa/v900_rope.py",),
+        tests=(K + "test_v900_attention.py",),
+        kind="triton",
+        notes="SBHD partial interleaved Q, KV and inverse output RoPE.",
+    ),
+    KernelEntry(
+        name="v900_csa2_sparse",
+        sources=("megatron/core/ops/attention/csa/v900_sparse.py",),
+        tests=(K + "test_v900_sparse.py", K + "test_v900_attention.py"),
+        kind="triton",
+        notes="Exact replay with disjoint keys. FP32 atomics on repeated keys use tolerance tests.",
+    ),
     KernelEntry(
         name="csa_output_rope_reconstruction",
         sources=("megatron/core/ops/attention/csa/output_rope.py",),
@@ -207,6 +242,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
         ),
         tests=(
+            K + "test_v900_attention.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa2.py",
             K + "test_fused_activations.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_hybrid_attention.py",
@@ -238,6 +274,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
         ),
         tests=(
+            K + "test_v900_attention.py",
             K + "test_dsv4_grouped_projection.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_hybrid_attention.py",
         ),
@@ -298,6 +335,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/hyper_connection.py",
         ),
         tests=(
+            K + "test_v900_mhc_mix.py",
+            K + "test_v900_mhc_proj.py",
+            K + "test_v900_mhc_coeff.py",
             K + "test_fused_triton_kernels.py",
             "tests/unit_tests/transformer/test_single_pass_mhc.py",
             "tests/unit_tests/models/test_v41_state_integration.py",
@@ -1041,6 +1081,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/csa_utils/thd_utils.py",
         ),
         tests=(
+            K + "test_v900_sparse.py",
+            K + "test_v900_attention.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa2.py",
             K + "test_component_nvtx.py",
             K + "test_csa_packed_kernels.py",

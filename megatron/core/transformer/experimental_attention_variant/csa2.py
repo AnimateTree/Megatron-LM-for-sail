@@ -1140,6 +1140,16 @@ class CSA2Indexer(MegatronModule):
                 indices, candidate_blocks = self._fused_topk_and_candidates(inputs)
             elif fused_topk:
                 indices = self._fused_topk(inputs)
+            elif (
+                self.precision == "mxfp8"
+                and os.getenv("V41_DEEPSELECT") == "1"
+                and thd_layout is None
+                and self.topk == 512
+                and selection_scores.shape[-1] in (2048, 4096)
+            ):
+                from transformer_engine.pytorch.cpp_extensions.v900_indexer import select
+
+                indices = select(selection_scores, self.topk)
             else:
                 indices = self.select_indices(selection_scores)
             if return_candidates and not fused_topk:
@@ -1250,6 +1260,26 @@ class CompressedSparseAttention2(MegatronModule):
         # Main attention and ordinary indexer Top-K reuse the DSv4 kernels.
         # Candidate operations and indexer supervision retain native math.
         self.use_fused_kernels = use_fused_dsa_kernels(config)
+        # Explicit opt-in. Keep RTC MXFP8 Top-K/candidate selection and shared
+        # state identical to the native SBHD path in all four variants.
+        mode = os.environ.get("V41_P0", "native")
+        if mode not in ("native", "index", "attn", "both"):
+            raise ValueError("V41_P0 must be native, index, attn or both")
+        if mode != "native" and (
+            getattr(config, "deterministic_mode", False)
+            or torch.are_deterministic_algorithms_enabled()
+        ):
+            raise ValueError("V41_P0 uses unordered FP32 atomics for repeated sparse keys")
+        self.v900_index = mode in ("index", "both")
+        self.v900_attn = mode in ("attn", "both")
+        if mode != "native" and (
+            self.use_fused_kernels
+            or not use_v900_selection(config)
+            or config.dsa_indexer_precision != "mxfp8"
+            or not config.dsa_indexer_use_sparse_loss
+            or get_pg_size(self.cp_group) != 1
+        ):
+            raise ValueError("V41_P0 requires native V900 MXFP8 selection, CP1 and sparse loss")
         self.softmax_scale = config.v_head_dim**-0.5 if softmax_scale is None else softmax_scale
         device = "cpu" if config.use_cpu_initialization else torch.cuda.current_device()
         self.attn_sink = mark_keep_in_fp32(
@@ -1381,6 +1411,9 @@ class CompressedSparseAttention2(MegatronModule):
                         f"{self.config.csa2_candidate_source_layer} in the same CSA2State."
                     )
                 candidates = state.candidates
+            compact_loss = self.v900_index or (
+                self.use_fused_kernels and self.indexer.use_fused_kernels
+            )
             with torch.set_grad_enabled(use_indexer_loss):
                 state.global_indices, scores, candidate_blocks = self.indexer.forward_with_scores(
                     x.detach(),
@@ -1392,12 +1425,9 @@ class CompressedSparseAttention2(MegatronModule):
                     candidates=candidates,
                     thd_layout=thd_layout,
                     compressed_layout=state.compressed_layout,
-                    return_scores=use_indexer_loss
-                    and not (self.use_fused_kernels and self.indexer.use_fused_kernels),
+                    return_scores=use_indexer_loss and not compact_loss,
                     return_candidates=self.is_candidate_source,
-                    return_loss_inputs=use_indexer_loss
-                    and self.use_fused_kernels
-                    and self.indexer.use_fused_kernels,
+                    return_loss_inputs=use_indexer_loss and compact_loss,
                     cp_group=cp_group,
                 )
             if self.is_candidate_source:
@@ -1758,10 +1788,54 @@ class CompressedSparseAttention2(MegatronModule):
         global_kv, topk, _ = self._shared_global_attention(x, qr, state, **shared_kwargs)
         return self._fused_attention(query, local, window, global_kv, topk, state, out_rope), None
 
+    def _forward_v900(self, query, local, window, x, qr, state, use_indexer_loss, out_rope):
+        """Run selected Triton paths with shared, detached teacher normalization."""
+        from megatron.core.ops.attention.csa.v900_sparse import sparse_attn, sparse_loss
+
+        if state.thd_layout is not None or query.ndim != 4 or query.size(1) != 1:
+            raise ValueError("V41_P0 requires SBHD and micro-batch size 1")
+        kv, indices = local, window
+        scores = loss = lse = None
+        if self.compress_ratio:
+            global_kv, topk, scores = self._shared_global_attention(
+                x, qr, state, use_indexer_loss=use_indexer_loss
+            )
+            kv, indices = self._attention_inputs(local, window, global_kv, topk)
+        if self.v900_attn:
+            output, lse = sparse_attn(query, kv, self.attn_sink, indices, self.softmax_scale)
+        else:
+            output = unfused_compressed_sparse_attn(
+                query, kv.float(), self.attn_sink, indices, self.softmax_scale
+            )
+        if scores is not None:
+            if self.v900_index:
+                loss = sparse_loss(
+                    scores,
+                    query,
+                    local,
+                    global_kv,
+                    self.attn_sink,
+                    window,
+                    topk,
+                    self.softmax_scale,
+                    self.config.dsa_indexer_loss_coeff,
+                    self.config.calculate_per_token_loss,
+                    lse,
+                )
+            else:
+                loss = self._compute_indexer_loss(query, local, global_kv, window, topk, scores)
+        if out_rope is not None:
+            output = out_rope(output.reshape(*query.shape)).reshape(output.shape)
+        return output, loss
+
     def _forward_attention(
         self, query, local, window, x, qr, state, use_indexer_loss, out_rope=None, **shared_kwargs
     ):
         """Dispatch the same selection, supervision and attention paths for CP=1 and CP>1."""
+        if (self.v900_index or self.v900_attn) and query.shape[0] > 0:
+            return self._forward_v900(
+                query, local, window, x, qr, state, use_indexer_loss, out_rope
+            )
         if not self.use_fused_kernels or query.shape[0] == 0:
             return self._forward_unfused(
                 query, local, window, x, qr, state, use_indexer_loss, out_rope, **shared_kwargs

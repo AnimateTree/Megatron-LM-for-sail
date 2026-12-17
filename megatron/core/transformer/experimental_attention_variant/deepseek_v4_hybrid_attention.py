@@ -82,6 +82,7 @@ def _initialize_grouped_output_projection(
 # per layer and microbatch dominates). Outputs and both gradients matched einsum bit for bit in
 # testing, but cuBLAS may select another algorithm for the strided operands on other GPUs or
 # library versions. MCORE_DSV4_GROUP_PROJ_BMM=0 restores einsum.
+_V41_PARTIAL_ROPE = env_flag("V41_PARTIAL_ROPE", False)
 _GROUP_PROJ_BMM = env_flag("MCORE_DSV4_GROUP_PROJ_BMM", True)
 
 
@@ -688,6 +689,17 @@ class DSv4HybridAttention(Attention):
                     self.config,
                     inverse=True,
                 )
+            elif (
+                _V41_PARTIAL_ROPE
+                and not packed_seq
+                and self.config.dsv4_version == "v4.1"
+                and not self.config.rotary_interleaved
+                and pos_dim == 64
+                and self.pg_collection.cp.size() == 1
+            ):
+                from megatron.core.ops.attention.csa.v900_rope import partial_rope
+
+                core_attn_out = partial_rope(core_attn_out, rotary_pos_emb, inverse=True)
             else:
                 content_part, rot_part = torch.split(
                     core_attn_out, [core_attn_out.size(-1) - pos_dim, pos_dim], dim=-1
@@ -1079,6 +1091,19 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                         boundary_kv = kv[:boundary_rows]
                         kv = kv[boundary_rows:]
                     key = value = kv
+                elif (
+                    _V41_PARTIAL_ROPE
+                    and not packed_seq
+                    and self.config.dsv4_version == "v4.1"
+                    and not self.config.rotary_interleaved
+                    and self.config.qk_pos_emb_head_dim == 64
+                    and cp_size == 1
+                    and boundary_kv_compressed is None
+                ):
+                    from megatron.core.ops.attention.csa.v900_rope import partial_rope
+
+                    query = partial_rope(q, rotary_pos_emb)
+                    key = value = partial_rope(kv.unsqueeze(-2), rotary_pos_emb)
                 else:
                     q_len = q.size()[0]
                     # Shorten rotary_pos_emb to the sequence length when inference_params
