@@ -37,6 +37,11 @@ ENV SAILSHMEM_HOME=/opt/sailSHMEM \
 ENV LD_LIBRARY_PATH=/opt/sailSHMEM/nvshmem_wrapper/lib:/opt/sailSHMEM/lib:${LD_LIBRARY_PATH} \
     LIBRARY_PATH=/opt/sailSHMEM/nvshmem_wrapper/lib:${LIBRARY_PATH}
 
+# megatron/core/nccl_allocator.py JIT-compiles with <nccl.h> and -lnccl.
+# Keep the PPU NCCL wrapper headers and libraries on the compiler search path.
+ENV CPATH=/usr/local/pccl/nccl_wrapper/include \
+    LIBRARY_PATH=/usr/local/pccl/nccl_wrapper/lib:${LIBRARY_PATH}
+
 RUN --mount=type=bind,source=pyproject.toml,target=/run/pyproject.toml <<'PPU_DEPENDENCIES'
 build_dir=$(mktemp -d)
 trap 'rm -rf "$build_dir"' EXIT
@@ -126,6 +131,22 @@ cmp vendor-before.json vendor-after.json
 
 python3 -m pip check
 PPU_DEPENDENCIES
+
+# FlashAttention 3 so TE can route to FA3 on PPU. TE discovers FA3 via the
+# flash-attn-3 distribution and the top-level flash_attn_interface module.
+ARG FA3_REF="3.0.0+v0.2.0.ppu2.2.1"
+RUN python3 -m pip uninstall -y flash_attn_3 \
+    && python3 -m pip install --no-deps --no-build-isolation \
+        "flash_attn_3==${FA3_REF}" \
+    && python3 -c "import importlib.metadata as m, flash_attn_interface as f; from packaging.version import Version; v = m.version('flash_attn_3'); assert Version(v).major == 3, v; assert hasattr(f, 'flash_attn_varlen_func'); print('flash_attn_3', v, 'ok')" \
+    && python3 -c "from transformer_engine.pytorch.attention.dot_product_attention.utils import FlashAttentionUtils as F; assert F.v3_is_installed and F.fa3_version.major == 3, (F.v3_is_installed, F.fa3_version); print('te selects flash-attn', F.fa3_version)"
+
+# TileLang PPU wheel for the DSA indexer (HAVE_TILELANG_INDEXER).
+# TileLang 0.1.12 requires apache-tvm-ffi<=0.1.11 (image ships 0.1.16);
+# pin 0.1.11 to match pyproject override-dependencies and cuDNN Frontend.
+ARG TILELANG_REF="0.1.12+v0.2.0.ppu2.2.1"
+RUN python3 -m pip install --no-build-isolation "tilelang==${TILELANG_REF}" 'apache-tvm-ffi==0.1.11' \
+    && python3 -c "import tilelang, tilelang.language; assert tilelang.__version__.startswith('0.1.12+'), tilelang.__version__; print('tilelang', tilelang.__version__, 'ok')"
 
 FROM dependencies AS runtime
 # Upstream Megatron-LM runs training from a source checkout that is installed
