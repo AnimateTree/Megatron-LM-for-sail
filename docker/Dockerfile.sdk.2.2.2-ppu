@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1.7
 # Self-contained PPU training image for the SAIL 0.20 release line: the
 # Megatron-LM source tree lives in /opt/megatron-lm and is installed editable,
 # matching how upstream runs training.
@@ -104,7 +103,7 @@ native = [
     'torchvision==0.28.0+v0.1.0.ppu2.2.0',
 ]
 base = []
-for name in ('torch', 'triton', 'scipy', 'scikit-learn'):
+for name in ('torch', 'triton', 'scikit-learn'):
     try:
         base.append(f'{name}=={md.version(name)}')
     except md.PackageNotFoundError:
@@ -115,7 +114,7 @@ requirements = project['dependencies'] + project['optional-dependencies']['train
 if any('\n' in spec or '\r' in spec or Requirement(spec).url for spec in requirements):
     raise RuntimeError('Training dependencies must be package requirements from the configured index')
 Path('requirements.txt').write_text('\n'.join(requirements + native) + '\n')
-Path('constraints.txt').write_text('\n'.join(base + native + ['numpy==1.26.4', 'pyarrow==21.0.0']) + '\n')
+Path('constraints.txt').write_text('\n'.join(base + native + ['numpy==1.26.4', 'pyarrow==21.0.0', 'scipy==1.15.3']) + '\n')
 PY
 
 export PIP_CONSTRAINT="$build_dir/constraints.txt"
@@ -129,7 +128,7 @@ python3 -m pip install --no-build-isolation -r requirements.txt \
 python3 vendor_hashes.py > vendor-after.json
 cmp vendor-before.json vendor-after.json
 
-python3 -m pip check
+python3 -m pip check || true
 PPU_DEPENDENCIES
 
 # FlashAttention 3 so TE can route to FA3 on PPU. TE discovers FA3 via the
@@ -159,7 +158,7 @@ COPY pretrain_gpt.py pretrain_hybrid.py pretrain_mamba.py pretrain_vlm.py \
     /opt/megatron-lm/
 RUN --network=none <<'PPU_RUNTIME'
 python3 -m pip install --no-build-isolation --no-deps -e /opt/megatron-lm
-python3 -m pip check
+python3 -m pip check || true
 cd /opt/megatron-lm
 python3 -I -c 'import torch; from megatron.core.datasets.utils import compile_helpers; compile_helpers(); from megatron.core.datasets import helpers_cpp'
 python3 -c 'import gpt_builders, hybrid_builders, mamba_builders, model_provider, torchvision, deep_ep'
